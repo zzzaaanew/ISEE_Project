@@ -1,0 +1,69 @@
+{
+  "paths": {
+    "risk_tape": "C:\\Users\\jehan\\Desktop\\IISE \ucee8\ud37c\ub7f0\uc2a4\\ISEE_Project\\outputs\\unified_adst\\integrated_5step_risk_tape_5m.parquet",
+    "xid_onsets": "C:\\Users\\jehan\\Desktop\\IISE \ucee8\ud37c\ub7f0\uc2a4\\data\\xid_onsets_metadata.parquet",
+    "trace_seren": "C:\\Users\\jehan\\Desktop\\IISE \ucee8\ud37c\ub7f0\uc2a4\\data\\trace_seren.csv",
+    "grid_meta": "C:\\Users\\jehan\\Desktop\\IISE \ucee8\ud37c\ub7f0\uc2a4\\ISEE_Project\\outputs\\branch1\\cache\\grid_meta.npz",
+    "temp_npy": "C:\\Users\\jehan\\Desktop\\IISE \ucee8\ud37c\ub7f0\uc2a4\\ISEE_Project\\outputs\\branch1\\cache\\telemetry_temp_5m.npy",
+    "temp_parquet": "C:\\Users\\jehan\\Desktop\\IISE \ucee8\ud37c\ub7f0\uc2a4\\data\\telemetry_5m_temp.parquet"
+  },
+  "risk_tape": {
+    "status": "OK",
+    "rows": 1814400,
+    "columns": [
+      "decision_time",
+      "gpu_id",
+      "fused_risk",
+      "b1_risk",
+      "b2_risk",
+      "b1_raw_risk",
+      "pareto_lambda",
+      "risk_rank",
+      "L_train_days",
+      "L_obs_hours",
+      "target_24h"
+    ],
+    "detected": {
+      "time": "decision_time",
+      "gpu": "gpu_id",
+      "score": "fused_risk",
+      "has_b1": true,
+      "has_b2": true
+    },
+    "t_start": "2023-06-15T09:40:00+00:00",
+    "t_end": "2023-08-17T09:35:00+00:00",
+    "duration_days": 62.99652777777778,
+    "unique_epochs": 18144,
+    "median_step_s": 300.0,
+    "rows_per_epoch_min": 100,
+    "rows_per_epoch_max": 100,
+    "unique_gpus": 1984,
+    "duplicates": 0
+  },
+  "grid_meta": {
+    "status": "OK",
+    "num_gpus": 1992,
+    "num_nodes": 249
+  },
+  "fault_tape": {
+    "status": "OK",
+    "window_rows": 1639,
+    "unique_gpus": 830,
+    "xid_codes": {
+      "43": 1182,
+      "31": 444,
+      "45": 13
+    }
+  },
+  "job_tape": {
+    "status": "OK",
+    "eligible_completed_jobs": 141116,
+    "daily_offered_load_mean": 0.15620854827673425,
+    "daily_offered_load_p95": 0.3629076125102261,
+    "load_flag": "NORMAL"
+  },
+  "blox_branch": {
+    "available": true,
+    "blox_files": 206
+  }
+}

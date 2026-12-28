@@ -56,13 +56,13 @@ SOFT_XID_CODES: frozenset[int] = frozenset({43})
 POLICY_ORDER = [
     "Reactive-FIFO", "Tiresias-Default", "Temp Top-K",
     "Risk-Placement Only", "ML Risk PM Only", "Joint Policy",
-    "Joint (Non-Clairvoyant)", "Oracle Top-K",
+    "Joint (Non-Clairvoyant)",
 ]
 POLICY_COLORS = {
     "Reactive-FIFO": "#64748b", "Tiresias-Default": "#334155",
     "Temp Top-K": "#f59e0b", "Risk-Placement Only": "#0ea5e9",
     "ML Risk PM Only": "#8b5cf6", "Joint Policy": "#10b981",
-    "Joint (Non-Clairvoyant)": "#059669", "Oracle Top-K": "#ef4444",
+    "Joint (Non-Clairvoyant)": "#059669",
 }
 
 
@@ -104,6 +104,9 @@ class Job:
     recovery_until_s: float = 0.0
     first_start_s: float = -1.0
     completion_s: float = -1.0
+    first_launch_epoch: int = -1
+    last_launch_epoch: int = -1
+    first_launch_gpus: tuple[int, ...] = ()
 
     restart_count: int = 0
     migration_count: int = 0
@@ -155,6 +158,7 @@ class SimConfig:
     preempt_overhead_s: float = 60.0
 
     risk_source: str = "ml"                # none | ml | temp | oracle
+    optimization_stage: str = "two_stage_legacy"  # two_stage_legacy | single_stage
     placement_mode: str = "consolidated"   # consolidated | risk_weighted
     vulnerability_mode: str = "clairvoyant"  # clairvoyant | non_clairvoyant
     use_2opt_refine: bool = True
@@ -162,6 +166,17 @@ class SimConfig:
     gamma_hot: float = 0.35
     gamma_node: float = 0.25
     node_risk_max_weight: float = 0.50
+
+    # Single-Stage Linear OR Parameters (Task 1 & Task 2)
+    top_pct: float = 100.0                 # 0..100 (% of 1,992 GPUs kept non-zero; 0=OFF)
+    omega_node: float = 0.50               # convex weight on 8-GPU node spillover risk
+    node_agg: str = "mean"                 # mean | max
+    beta_risk: float = 0.50                # expected fault-loss scale (controls Soft Deferral vs wait)
+    lambda_pack: float = 1e-3              # linear node-fragmentation penalty
+    allow_deferral: bool = True            # Single-Stage y_j in {0,1} Soft Deferral
+    junho_lexicographic: bool = False      # Junho E59/Joint comparator (u_j+660s, no node/pack/defer)
+    wait_tier_boost: float = 1.2           # Tiresias Q1 priority weight in w_wait
+    solver_mode: str = "legacy_2opt"       # legacy_2opt | greedy | sa | tabu | milp
 
     pm_enabled: bool = False
     pm_budget_k: int = 50
@@ -238,12 +253,20 @@ def _find_existing(candidates: list[Path]) -> Path | None:
     return None
 
 
-def resolve_default_paths(risk_tape_override: Path | None = None) -> dict[str, Path | None]:
+def resolve_default_paths(risk_tape_override: Path | None = None, prefer_full_scores: bool = False) -> dict[str, Path | None]:
+    full_cands = [
+        PARENT_ROOT / "outputs" / "unified_adst" / "integrated_5step_full_scores_5m.parquet",
+        PROJECT_ROOT / "outputs" / "unified_adst" / "integrated_5step_full_scores_5m.parquet",
+    ]
+    top100_cands = [
+        PARENT_ROOT / "outputs" / "unified_adst" / "integrated_5step_risk_tape_5m.parquet",
+        PROJECT_ROOT / "outputs" / "unified_adst" / "integrated_5step_risk_tape_5m.parquet",
+        PROJECT_ROOT / "outputs" / "unified_adst" / "unified_adst_risk_tape.parquet",
+    ]
+    tape_cands = (full_cands + top100_cands) if prefer_full_scores else (top100_cands + full_cands)
     return {
-        "risk_tape": risk_tape_override or _find_existing([
-            PROJECT_ROOT / "outputs" / "unified_adst" / "integrated_5step_risk_tape_5m.parquet",
-            PROJECT_ROOT / "outputs" / "unified_adst" / "unified_adst_risk_tape.parquet",
-        ]),
+        "risk_tape": risk_tape_override or _find_existing(tape_cands),
+        "full_scores": _find_existing(full_cands),
         "xid_onsets": _find_existing([
             PROJECT_ROOT / "data" / "xid_onsets_metadata.parquet",
             PARENT_ROOT / "data" / "xid_onsets_metadata.parquet",
@@ -674,6 +697,151 @@ def load_ml_risk_feed(parquet_path: Path, topology: TopologyFeed, synergy_eta: f
     return feed.with_synergy_eta(synergy_eta), t0_ns, t_end_ns, num_epochs
 
 
+class DenseRiskFeed:
+    """Memory-compact (T, G) dense risk feed with O(1) zero-copy Top-p% slicing."""
+
+    _E_I32 = np.zeros(0, dtype=np.int32)
+    _E_F32 = np.zeros(0, dtype=np.float32)
+    _E_U16 = np.zeros(0, dtype=np.uint16)
+
+    def __init__(
+        self, fused_mat: np.ndarray, rank_mat: np.ndarray, name: str = "ml_dense",
+        top_pct: float = 100.0, metadata: dict[str, Any] | None = None,
+    ) -> None:
+        self.fused_mat = fused_mat
+        self.rank_mat = rank_mat
+        self.num_epochs, self.num_gpus = int(fused_mat.shape[0]), int(fused_mat.shape[1])
+        self.name = name
+        self.top_pct = float(top_pct)
+        self.k_cut = 0 if self.top_pct <= 0.0 else min(self.num_gpus, int(math.ceil(self.top_pct / 100.0 * self.num_gpus)))
+        self.metadata = metadata or {}
+
+    def with_top_pct(self, top_pct: float) -> "DenseRiskFeed":
+        return DenseRiskFeed(self.fused_mat, self.rank_mat, name=f"{self.name}_p{top_pct:g}", top_pct=top_pct, metadata=self.metadata)
+
+    def dense_epoch(self, epoch_bin: int) -> np.ndarray:
+        if epoch_bin < 0 or epoch_bin >= self.num_epochs or self.k_cut <= 0:
+            return np.zeros(self.num_gpus, dtype=np.float32)
+        if self.k_cut >= self.num_gpus:
+            return self.fused_mat[epoch_bin]
+        return np.where(self.rank_mat[epoch_bin] <= self.k_cut, self.fused_mat[epoch_bin], np.float32(0.0))
+
+    def snapshot(self, epoch_bin: int) -> RiskSnapshot:
+        """Return sparse RiskSnapshot for Top-K (capped at min(k_cut, 100) for ledger/PM compatibility)."""
+        if epoch_bin < 0 or epoch_bin >= self.num_epochs or self.k_cut <= 0:
+            return RiskSnapshot(epoch_bin, self._E_I32, self._E_F32, self._E_F32, None, None, self._E_U16)
+        k_snap = min(self.k_cut, 100)
+        rk = self.rank_mat[epoch_bin]
+        g_idx = np.flatnonzero(rk <= k_snap).astype(np.int32)
+        if not len(g_idx):
+            return RiskSnapshot(epoch_bin, self._E_I32, self._E_F32, self._E_F32, None, None, self._E_U16)
+        ord_i = np.argsort(rk[g_idx], kind="stable")
+        g_idx = g_idx[ord_i]
+        vals = self.fused_mat[epoch_bin, g_idx]
+        return RiskSnapshot(epoch_bin, g_idx, vals, vals, None, None, rk[g_idx])
+
+
+def load_dense_ml_risk_feed(parquet_path: Path, topology: TopologyFeed) -> tuple[DenseRiskFeed, int, int, int]:
+    """Stream-load a full (1,992-GPU x 5m) or partial parquet into compact (T, G) float32/uint16 matrices."""
+    pf = pq.ParquetFile(parquet_path)
+    cols = set(pf.schema_arrow.names)
+    tc = next((c for c in ["decision_time", "timestamp", "Time_5m", "time"] if c in cols), None)
+    gc = next((c for c in ["gpu_id", "gpu_uid", "resource_id"] if c in cols), None)
+    sc = next((c for c in ["fused_risk", "risk_score", "probability", "score", "final_risk", "pred_risk"] if c in cols), None)
+    rkc = next((c for c in ["risk_rank", "rank"] if c in cols), None)
+    if not (tc and gc and sc):
+        raise ValueError(f"Risk tape {parquet_path} missing required columns. Found: {sorted(cols)}")
+
+    ts_col = pq.read_table(parquet_path, columns=[tc]).column(0).to_pandas()
+    ts_all = pd.to_datetime(ts_col, utc=True).astype("datetime64[ns, UTC]").astype("int64").to_numpy()
+    t0_ns, t_end_ns = int(ts_all.min()), int(ts_all.max())
+    num_epochs = int(round((t_end_ns - t0_ns) / float(STEP_NS))) + 1
+    del ts_col, ts_all
+
+    ng = topology.num_gpus
+    fused_mat = np.zeros((num_epochs, ng), dtype=np.float32)
+    rank_mat = np.full((num_epochs, ng), ng + 1, dtype=np.uint16)
+    gpu_index = pd.Index(topology.gpu_ids)
+    read_cols = [tc, gc, sc] + ([rkc] if rkc else [])
+
+    for batch in pf.iter_batches(batch_size=2_000_000, columns=read_cols):
+        ts_b = pd.to_datetime(batch.column(tc).to_pandas(), utc=True).astype("datetime64[ns, UTC]").astype("int64").to_numpy()
+        ep_b = np.rint((ts_b - t0_ns) / float(STEP_NS)).astype(np.int32)
+        g_b = gpu_index.get_indexer(batch.column(gc).to_pandas().astype(str))
+        v_b = batch.column(sc).to_numpy(zero_copy_only=False).astype(np.float32, copy=False)
+        ok = (ep_b >= 0) & (ep_b < num_epochs) & (g_b >= 0) & np.isfinite(v_b)
+        if not ok.any():
+            continue
+        ep_ok, g_ok = ep_b[ok], g_b[ok]
+        fused_mat[ep_ok, g_ok] = v_b[ok]
+        if rkc is not None:
+            r_b = batch.column(rkc).to_numpy(zero_copy_only=False).astype(np.uint16, copy=False)
+            rank_mat[ep_ok, g_ok] = r_b[ok]
+
+    if rkc is None:
+        for ep in range(num_epochs):
+            ord_g = np.argsort(-fused_mat[ep], kind="stable")
+            rank_mat[ep, ord_g] = np.arange(1, ng + 1, dtype=np.uint16)
+
+    feed = DenseRiskFeed(fused_mat, rank_mat, name="ml_dense", top_pct=100.0, metadata={"source_path": str(parquet_path)})
+    return feed, t0_ns, t_end_ns, num_epochs
+
+
+def load_multi_branch_dense_feeds(
+    parquet_path: Path, topology: TopologyFeed, score_cols: tuple[str, ...] = ("fused_risk", "b1_risk", "b2_risk"),
+) -> tuple[dict[str, DenseRiskFeed], int, int, int]:
+    """Stream full-1,992 parquet once into DenseRiskFeed per branch score column (for Fusion vs Branch 1/2 study)."""
+    pf = pq.ParquetFile(parquet_path)
+    cols = set(pf.schema_arrow.names)
+    tc = next((c for c in ["decision_time", "timestamp", "Time_5m", "time"] if c in cols), None)
+    gc = next((c for c in ["gpu_id", "gpu_uid", "resource_id"] if c in cols), None)
+    rkc = next((c for c in ["risk_rank", "rank"] if c in cols), None)
+    avail_sc = [c for c in score_cols if c in cols]
+    if not (tc and gc and avail_sc):
+        raise ValueError(f"Parquet {parquet_path} missing required columns. Found: {sorted(cols)}")
+
+    ts_col = pq.read_table(parquet_path, columns=[tc]).column(0).to_pandas()
+    ts_all = pd.to_datetime(ts_col, utc=True).astype("datetime64[ns, UTC]").astype("int64").to_numpy()
+    t0_ns, t_end_ns = int(ts_all.min()), int(ts_all.max())
+    num_epochs = int(round((t_end_ns - t0_ns) / float(STEP_NS))) + 1
+    del ts_col, ts_all
+
+    ng = topology.num_gpus
+    mats = {c: np.zeros((num_epochs, ng), dtype=np.float32) for c in avail_sc}
+    fused_rank = np.full((num_epochs, ng), ng + 1, dtype=np.uint16) if (rkc and "fused_risk" in avail_sc) else None
+    gpu_index = pd.Index(topology.gpu_ids)
+    read_cols = [tc, gc] + avail_sc + ([rkc] if fused_rank is not None else [])
+
+    for batch in pf.iter_batches(batch_size=2_000_000, columns=read_cols):
+        ts_b = pd.to_datetime(batch.column(tc).to_pandas(), utc=True).astype("datetime64[ns, UTC]").astype("int64").to_numpy()
+        ep_b = np.rint((ts_b - t0_ns) / float(STEP_NS)).astype(np.int32)
+        g_b = gpu_index.get_indexer(batch.column(gc).to_pandas().astype(str))
+        ok_base = (ep_b >= 0) & (ep_b < num_epochs) & (g_b >= 0)
+        if not ok_base.any():
+            continue
+        for sc in avail_sc:
+            v_b = batch.column(sc).to_numpy(zero_copy_only=False).astype(np.float32, copy=False)
+            ok = ok_base & np.isfinite(v_b)
+            if ok.any():
+                mats[sc][ep_b[ok], g_b[ok]] = v_b[ok]
+        if fused_rank is not None:
+            r_b = batch.column(rkc).to_numpy(zero_copy_only=False).astype(np.uint16, copy=False)
+            fused_rank[ep_b[ok_base], g_b[ok_base]] = r_b[ok_base]
+
+    feeds: dict[str, DenseRiskFeed] = {}
+    for sc in avail_sc:
+        if sc == "fused_risk" and fused_rank is not None:
+            rmat = fused_rank
+        else:
+            rmat = np.empty((num_epochs, ng), dtype=np.uint16)
+            m = mats[sc]
+            for ep in range(num_epochs):
+                ord_g = np.argsort(-m[ep], kind="stable")
+                rmat[ep, ord_g] = np.arange(1, ng + 1, dtype=np.uint16)
+        feeds[sc] = DenseRiskFeed(mats[sc], rmat, name=sc, top_pct=100.0, metadata={"source_path": str(parquet_path), "score_col": sc})
+    return feeds, t0_ns, t_end_ns, num_epochs
+
+
 def build_temp_risk_feed(
     temp_npy: Path | None, temp_pq: Path | None, topology: TopologyFeed,
     t0_ns: int, num_epochs: int, top_k: int = 100, leakage_buffer_bins: int = 3,
@@ -778,16 +946,20 @@ class SimulatorDataBundle:
     topology: TopologyFeed
     job_feed: JobTapeFeed
     fault_feed: FaultTapeFeed
-    ml_risk_feed: CSRRiskFeed
+    ml_risk_feed: CSRRiskFeed | DenseRiskFeed
     temp_risk_feed: CSRRiskFeed | None
     t0_ns: int
     t_end_ns: int
     num_epochs: int
     input_paths: dict[str, Path | None]
+    dense_risk_feed: DenseRiskFeed | None = None
 
     @classmethod
-    def load_from_disk(cls, risk_tape_path: Path | None = None, synergy_eta: float = 0.25, load_temp: bool = True) -> "SimulatorDataBundle":
-        paths = resolve_default_paths(risk_tape_path)
+    def load_from_disk(
+        cls, risk_tape_path: Path | None = None, synergy_eta: float = 0.25,
+        load_temp: bool = True, prefer_full_scores: bool = False,
+    ) -> "SimulatorDataBundle":
+        paths = resolve_default_paths(risk_tape_path, prefer_full_scores=prefer_full_scores)
         for req in ("risk_tape", "xid_onsets", "trace_seren"):
             if paths[req] is None:
                 raise FileNotFoundError(f"Required input '{req}' not found.")
@@ -797,7 +969,13 @@ class SimulatorDataBundle:
             if cand and cand.exists():
                 fallback_ids = sorted(pq.read_table(cand, columns=["gpu_id"]).to_pandas()["gpu_id"].astype(str).unique().tolist())
         topo = TopologyFeed.from_grid_meta(paths["grid_meta"], fallback_gpu_ids=fallback_ids)
-        ml_feed, t0_ns, t_end_ns, num_epochs = load_ml_risk_feed(paths["risk_tape"], topo, synergy_eta=synergy_eta)
+        n_rows = pq.ParquetFile(paths["risk_tape"]).metadata.num_rows
+        if prefer_full_scores or n_rows > 5_000_000:
+            dense_feed, t0_ns, t_end_ns, num_epochs = load_dense_ml_risk_feed(paths["risk_tape"], topo)
+            ml_feed: CSRRiskFeed | DenseRiskFeed = dense_feed
+        else:
+            ml_feed, t0_ns, t_end_ns, num_epochs = load_ml_risk_feed(paths["risk_tape"], topo, synergy_eta=synergy_eta)
+            dense_feed = None
         fault_feed = FaultTapeFeed.from_xid_parquet(paths["xid_onsets"], topo, t0_ns, t_end_ns, num_epochs)
         job_feed = JobTapeFeed.from_trace_csv(paths["trace_seren"], t0_ns, t_end_ns, topo.num_gpus)
         temp_feed = None
@@ -806,7 +984,7 @@ class SimulatorDataBundle:
                 temp_feed = build_temp_risk_feed(paths["temp_npy"], paths["temp_parquet"], topo, t0_ns, num_epochs)
             except FileNotFoundError:
                 temp_feed = None
-        return cls(topo, job_feed, fault_feed, ml_feed, temp_feed, t0_ns, t_end_ns, num_epochs, paths)
+        return cls(topo, job_feed, fault_feed, ml_feed, temp_feed, t0_ns, t_end_ns, num_epochs, paths, dense_feed)
 
 
 # =====================================================================
@@ -1061,7 +1239,7 @@ def compute_job_vulnerability(job: Job, config: SimConfig) -> float:
 
 
 class RiskFieldBuffers:
-    """O(100) sparse update GPU & Node risk buffers (Zone 3 Clean Pool == 0.0)."""
+    """Vectorized GPU & Node risk buffers supporting both Legacy 2-Stage and Single-Stage Linear OR."""
 
     def __init__(self, num_gpus: int, gpus_per_node: int = GPUS_PER_NODE) -> None:
         self.num_gpus, self.gpus_per_node = num_gpus, gpus_per_node
@@ -1070,6 +1248,7 @@ class RiskFieldBuffers:
         self.gpu_fused_risk = np.zeros(num_gpus, dtype=np.float32)
         self.gpu_rank = np.zeros(num_gpus, dtype=np.uint16)
         self.node_risk = np.zeros(self.num_nodes, dtype=np.float32)
+        self.combined_gpu_risk = np.zeros(num_gpus, dtype=np.float32)
         self._prev_g = np.zeros(0, dtype=np.int32)
         self._prev_n = np.zeros(0, dtype=np.int32)
 
@@ -1087,12 +1266,28 @@ class RiskFieldBuffers:
         self.gpu_fused_risk[top_g] = snapshot.top_fused_risk
         self.gpu_rank[top_g] = snapshot.top_rank
         touched = np.unique(top_g // self.gpus_per_node)
-        gpn = self.gpus_per_node
-        for n in touched:
-            ni = int(n)
-            sl = self.gpu_eff_risk[ni * gpn : (ni + 1) * gpn]
-            self.node_risk[ni] = float(sl.sum()) / float(gpn) + node_max_weight * float(sl.max())
+        mat = self.gpu_eff_risk.reshape(self.num_nodes, self.gpus_per_node)
+        self.node_risk[touched] = mat[touched].mean(axis=1) + np.float32(node_max_weight) * mat[touched].max(axis=1)
         self._prev_g, self._prev_n = top_g, touched
+
+    def update_single_stage(self, eff_dense: np.ndarray, omega_node: float = 0.50, node_agg: str = "mean") -> None:
+        """Vectorized O(G) update for Single-Stage linear cost r_tilde = (1-omega)*r + omega*R_node."""
+        self.gpu_eff_risk[:] = eff_dense
+        self.gpu_fused_risk[:] = eff_dense
+        mat = self.gpu_eff_risk.reshape(self.num_nodes, self.gpus_per_node)
+        if node_agg == "max":
+            self.node_risk[:] = mat.max(axis=1)
+        else:
+            self.node_risk[:] = mat.mean(axis=1)
+        w = np.float32(omega_node)
+        if w <= 0.0:
+            self.combined_gpu_risk[:] = self.gpu_eff_risk
+        elif w >= 1.0:
+            self.combined_gpu_risk[:] = np.repeat(self.node_risk, self.gpus_per_node)
+        else:
+            self.combined_gpu_risk[:] = (np.float32(1.0) - w) * self.gpu_eff_risk + w * np.repeat(self.node_risk, self.gpus_per_node)
+        self._prev_g = np.zeros(0, dtype=np.int32)
+        self._prev_n = np.zeros(0, dtype=np.int32)
 
 
 def place_consolidated_batch(cluster: FastClusterState, ordered_jobs: Sequence[Job]) -> list[tuple[Job, tuple[int, ...]]]:
@@ -1280,6 +1475,192 @@ def place_risk_weighted_batch(
 
 
 # =====================================================================
+# 6B. Single-Stage Joint Linear OR Solver (Task 1 & Task 2; Task 3 Plug-In)
+# =====================================================================
+def compute_single_stage_vuln_gpu_h(job: Job, cfg: SimConfig) -> float:
+    """Non-Clairvoyant expected fault loss vulnerability V_j(t) in GPU-hours."""
+    unckpt = max(0.0, job.progress_s - job.last_checkpoint_progress_s)
+    if cfg.junho_lexicographic:
+        return float(job.gpu_demand * (unckpt + 660.0) / 3600.0)
+    dt = float(cfg.decision_interval_s)
+    return float(job.gpu_demand * (cfg.restart_delay_s + min(job.checkpoint_interval_s, unckpt + dt)) / 3600.0)
+
+
+def compute_single_stage_wait_cost_gpu_h(job: Job, now_s: float, cfg: SimConfig) -> float:
+    """1-epoch deferral cost w_j^wait(t) in GPU-hours with anti-starvation aging."""
+    wait_s = max(0.0, now_s - job.submit_time_s)
+    tier = cfg.wait_tier_boost if job.attained_service_s < cfg.tiresias_quantum_s else 1.0
+    phi = tier * (1.0 + wait_s / max(cfg.checkpoint_interval_s, 1.0))
+    return float(job.gpu_demand * (cfg.decision_interval_s / 3600.0) * phi)
+
+
+def _pick_single_stage_gpus(
+    cluster: FastClusterState, dem: int, vj: float, rb: RiskFieldBuffers,
+    risk_scale: float, lam_pack: float,
+) -> tuple[int, ...] | None:
+    if cluster.total_free_gpus < dem:
+        return None
+    nfc = cluster.node_free_count
+    gpn = cluster.gpus_per_node
+    r_tilde = rb.combined_gpu_risk
+    r_2d = r_tilde.reshape(cluster.num_nodes, gpn)
+    avail_2d = (cluster.gpu_state == int(GPUState.AVAILABLE)).reshape(cluster.num_nodes, gpn)
+
+    # Exact O(N_nodes) vectorized single-node selection for dem <= gpn
+    if dem <= gpn:
+        cands = np.flatnonzero(nfc >= dem)
+        if len(cands):
+            r_sub = np.where(avail_2d[cands], r_2d[cands], np.float32(1e9))
+            r_sorted = np.sort(r_sub, axis=1)
+            r_sums = r_sorted[:, :dem].sum(axis=1, dtype=np.float64)
+            free_after = (nfc[cands] - dem).astype(np.float64)
+            costs = risk_scale * vj * r_sums + lam_pack * (free_after / float(gpn))
+            bn = int(cands[int(np.lexsort((cands, free_after, costs))[0])])
+            fl = cluster.free_gpus_on_node(bn)
+            if dem < len(fl):
+                fl.sort(key=lambda g: (float(r_tilde[g]), g))
+            return tuple(fl[:dem])
+
+    # Multi-node Gang-Job selection minimizing linear risk + excess fragmentation
+    nonempty = np.flatnonzero(nfc > 0)
+    if not len(nonempty):
+        return None
+    r_sub = np.where(avail_2d[nonempty], r_2d[nonempty], np.float32(1e9))
+    r_sorted = np.sort(r_sub, axis=1)
+    cnt = nfc[nonempty].astype(np.int32)
+    csum = np.cumsum(r_sorted, axis=1, dtype=np.float64)
+    sum_all = csum[np.arange(len(nonempty)), cnt - 1]
+    per_gpu_score = risk_scale * vj * (sum_all / cnt) + (lam_pack / cnt)
+    ord_idx = np.lexsort((nonempty, -cnt, per_gpu_score))
+    ordered_n = nonempty[ord_idx]
+
+    rem, used, chosen = dem, set(), []
+    for n_raw in ordered_n:
+        if rem <= 0:
+            break
+        if rem <= gpn:
+            rs_nodes = np.array([int(n) for n in ordered_n if int(n) not in used and int(nfc[int(n)]) >= rem], dtype=np.int32)
+            if len(rs_nodes):
+                rs_sub = np.where(avail_2d[rs_nodes], r_2d[rs_nodes], np.float32(1e9))
+                rs_sums = np.sort(rs_sub, axis=1)[:, :rem].sum(axis=1, dtype=np.float64)
+                fa = (nfc[rs_nodes] - rem).astype(np.float64)
+                c_rem = risk_scale * vj * rs_sums + lam_pack * (fa / float(gpn))
+                bn = int(rs_nodes[int(np.lexsort((rs_nodes, fa, c_rem))[0])])
+                fl = cluster.free_gpus_on_node(bn)
+                if rem < len(fl):
+                    fl.sort(key=lambda g: (float(r_tilde[g]), g))
+                chosen.extend(fl[:rem])
+                rem = 0
+                break
+        ni = int(n_raw)
+        if ni in used:
+            continue
+        take = min(rem, int(nfc[ni]))
+        fl = cluster.free_gpus_on_node(ni)
+        if take < len(fl):
+            fl.sort(key=lambda g: (float(r_tilde[g]), g))
+        chosen.extend(fl[:take])
+        used.add(ni)
+        rem -= take
+    return tuple(chosen) if len(chosen) == dem else None
+
+
+def solve_single_stage_epoch(
+    now_s: float, cluster: FastClusterState, ordered_jobs: Sequence[Job],
+    rb: RiskFieldBuffers, cfg: SimConfig, epoch_idx: int = 0, telemetry: Any = None,
+) -> tuple[list[tuple[Job, tuple[int, ...]]], int]:
+    """Single-Stage linear OR solver: decides admission y_j, GPU assignment x_{j,i}, node packing z_{j,s}.
+
+    Returns `(launches, deferral_count)`. Pluggable entry point for Track B (greedy / sa / tabu / milp).
+    """
+    if not ordered_jobs or cluster.total_free_gpus <= 0:
+        return [], 0
+
+    risk_scale = cfg.beta_risk if cfg.beta_risk > 0.0 else 1.0
+    lam_pack = 0.0 if cfg.junho_lexicographic else cfg.lambda_pack
+    gpn = cluster.gpus_per_node
+    r_tilde = rb.combined_gpu_risk
+
+    # Select candidate batch up to available capacity (preserving Blox Tiresias order), then place highest-V_j first
+    cand_batch, rem_free = [], cluster.total_free_gpus
+    for idx, j in enumerate(ordered_jobs):
+        if j.gpu_demand <= rem_free:
+            cand_batch.append((compute_single_stage_vuln_gpu_h(j, cfg), idx, j))
+            rem_free -= j.gpu_demand
+            if rem_free == 0:
+                break
+    if not cand_batch:
+        return [], 0
+
+    cand_batch.sort(key=lambda t: (-t[0], -t[2].gpu_demand, t[1]))
+
+    # Track B pluggable solver dispatch (exact shared linear objective, NO 2-Opt)
+    if cfg.solver_mode != "legacy_2opt":
+        if str(THIS_DIR) not in sys.path:
+            sys.path.insert(0, str(THIS_DIR))
+        from single_stage_solvers import dispatch_single_stage_solver
+        demands = [j.gpu_demand for _, _, j in cand_batch]
+        vulns_s = [float(v) * risk_scale for v, _, _ in cand_batch]
+        init_avail = (cluster.gpu_state == int(GPUState.AVAILABLE))
+        init_nf = cluster.node_free_count.copy()
+        assigned = dispatch_single_stage_solver(
+            cfg.solver_mode, demands, vulns_s, r_tilde, init_avail, init_nf,
+            gpn, lam_pack, seed=cfg.seed + epoch_idx, telemetry=telemetry,
+        )
+        launches_s: list[tuple[Job, tuple[int, ...]]] = []
+        for (_, _, job), gpus in zip(cand_batch, assigned):
+            cluster.assign_job(job, gpus)
+            launches_s.append((job, gpus))
+        return launches_s, 0
+    launches: list[tuple[Job, tuple[int, ...]]] = []
+    vulns: list[float] = []
+    r_sums: list[float] = []
+    defer_count = 0
+
+    for vj, _, job in cand_batch:
+        gpus = _pick_single_stage_gpus(cluster, job.gpu_demand, vj, rb, risk_scale, lam_pack)
+        if gpus is None:
+            continue
+        r_sum = float(sum(float(r_tilde[g]) for g in gpus))
+        if cfg.allow_deferral and (not cfg.junho_lexicographic) and cfg.beta_risk > 0.0 and r_sum > 0.0:
+            min_nodes = (job.gpu_demand + gpn - 1) // gpn
+            used_nodes = len({g // gpn for g in gpus})
+            excess_nodes = max(0, used_nodes - min_nodes)
+            launch_cost = cfg.beta_risk * vj * r_sum + lam_pack * excess_nodes
+            w_wait = compute_single_stage_wait_cost_gpu_h(job, now_s, cfg)
+            if launch_cost > w_wait:
+                defer_count += 1
+                continue
+        cluster.assign_job(job, gpus)
+        launches.append((job, gpus))
+        vulns.append(vj)
+        r_sums.append(r_sum)
+
+    # Deterministic 2-Opt swap across admitted same-demand jobs on the exact linear objective sum(V_j * sum r_tilde)
+    if cfg.use_2opt_refine and len(launches) >= 2 and max(r_sums) > 0.0:
+        by_dem: dict[int, list[int]] = {}
+        for idx, (job, _) in enumerate(launches):
+            by_dem.setdefault(job.gpu_demand, []).append(idx)
+        mut = [[j, g] for j, g in launches]
+        for idxs in by_dem.values():
+            if len(idxs) < 2 or (max(r_sums[i] for i in idxs) - min(r_sums[i] for i in idxs) <= 1e-12):
+                continue
+            sv = sorted(idxs, key=lambda i: (-vulns[i], i))
+            sc = sorted(idxs, key=lambda i: (r_sums[i], i))
+            if [r_sums[i] for i in sv] != [r_sums[i] for i in sc]:
+                gmap = {sv[k]: mut[sc[k]][1] for k in range(len(idxs))}
+                for i in idxs:
+                    job_i: Job = mut[i][0]
+                    ng: tuple[int, ...] = gmap[i]
+                    mut[i][1] = ng
+                    job_i.assigned_gpus = ng
+                    for g in ng:
+                        cluster.gpu_job_id[g] = job_i.job_id
+        launches = [(x[0], x[1]) for x in mut]
+    return launches, defer_count
+
+
+# =====================================================================
 # 7. Decomposed 7-Metric Loss Ledger & Surge Frame Recorder
 # =====================================================================
 @dataclass
@@ -1290,6 +1671,7 @@ class SimulationResult:
     surge_frames: list[dict[str, Any]]
     job_jcts_all: np.ndarray
     job_jcts_ge8: np.ndarray
+    hit_events: list[dict[str, Any]] = field(default_factory=list)
 
 
 class LossLedger:
@@ -1308,7 +1690,7 @@ class LossLedger:
         self.ss_raw_risk_s = self.ss_vuln_risk = 0.0
         self.ss_pm_s = self.ss_drain_s = self.ss_hard_s = self.ss_soft_s = 0.0
         self.ss_mig_s = self.ss_prm_s = 0.0
-        self.ss_mig_n = self.ss_prm_n = 0
+        self.ss_mig_n = self.ss_prm_n = self.ss_deferrals = 0
         self.ss_run_s = self.ss_tot_s = self.ss_keff_sum = 0.0
         self.ss_epochs = 0
         self.ss_keff_min = config.pm_budget_k if config.pm_enabled else 0
@@ -1322,7 +1704,8 @@ class LossLedger:
         b = self._daily.get(d)
         if b is None:
             b = {"day_idx": float(d), "xid_events": 0.0, "job_interruptions": 0.0, "avoided_by_pm": 0.0,
-                 "avoided_by_idle": 0.0, "lost_gpu_s": 0.0, "pm_gpu_s": 0.0, "running_gpu_s": 0.0, "total_gpu_s": 0.0}
+                 "avoided_by_idle": 0.0, "rollback_gpu_s": 0.0, "lost_gpu_s": 0.0, "pm_gpu_s": 0.0,
+                 "running_gpu_s": 0.0, "total_gpu_s": 0.0}
             self._daily[d] = b
         return b
 
@@ -1342,6 +1725,7 @@ class LossLedger:
             self.full_fail_lost_s += lost
             self.full_hits += 1
             day["job_interruptions"] += 1.0
+            day["rollback_gpu_s"] += rb_s
             day["lost_gpu_s"] += lost
         elif outcome == "avoided_pm":
             day["avoided_by_pm"] += 1.0
@@ -1398,7 +1782,11 @@ class LossLedger:
             if self.config.pm_enabled:
                 self.ss_keff_sum += float(k_eff)
                 self.ss_keff_min = min(self.ss_keff_min, k_eff)
-            if len(snap.top_gpu_idx):
+            if self.config.optimization_stage == "single_stage":
+                busy_all = (st == int(GPUState.RUNNING)) | (st == int(GPUState.DRAINING))
+                if busy_all.any():
+                    self.ss_raw_risk_s += float(rb.gpu_eff_risk[busy_all].sum()) * dt_s
+            elif len(snap.top_gpu_idx):
                 tg = snap.top_gpu_idx
                 busy = (st[tg] == int(GPUState.RUNNING)) | (st[tg] == int(GPUState.DRAINING))
                 if busy.any():
@@ -1456,12 +1844,19 @@ class LossLedger:
         c = self.config
         summary = {
             "run_id": c.run_id, "policy_name": c.policy_name, "scheduler": c.scheduler,
+            "optimization_stage": c.optimization_stage, "top_pct": c.top_pct,
+            "omega_node": c.omega_node, "node_agg": c.node_agg, "beta_risk": c.beta_risk,
+            "lambda_pack": c.lambda_pack, "allow_deferral": c.allow_deferral,
+            "junho_lexicographic": c.junho_lexicographic, "soft_deferral_count": self.ss_deferrals,
             "preemption_mode": c.preemption_mode, "risk_source": c.risk_source,
             "placement_mode": c.placement_mode, "vulnerability_mode": c.vulnerability_mode,
             "pm_enabled": c.pm_enabled, "pm_budget_k": c.pm_budget_k, "pm_budget_mode": c.pm_budget_mode,
             "drain_mode": c.drain_mode, "xid_severity_mode": c.xid_severity_mode, "rho_43": c.rho_43,
             "node_correlated_fault": c.node_correlated_fault, "checkpoint_interval_s": c.checkpoint_interval_s,
             "restart_delay_s": c.restart_delay_s, "load_scale": c.load_scale, "faults_enabled": c.faults_enabled,
+            "checkpoint_rollback_gpu_s": self.ss_ckpt_s,
+            "restart_overhead_gpu_s": self.ss_restart_s,
+            "job_failure_lost_gpu_s": self.ss_fail_lost_s,
             "job_failure_lost_gpu_hours": self.ss_fail_lost_s / 3600.0,
             "checkpoint_rollback_gpu_hours": self.ss_ckpt_s / 3600.0,
             "restart_overhead_gpu_hours": self.ss_restart_s / 3600.0,
@@ -1496,15 +1891,19 @@ class LossLedger:
             "effective_k_mean": (self.ss_keff_sum / max(self.ss_epochs, 1)) if c.pm_enabled else 0.0,
             "effective_k_min": self.ss_keff_min if c.pm_enabled else 0,
         }
-        daily_rows, cum_l = [], 0.0
+        daily_rows, cum_l, cum_rb = [], 0.0, 0.0
         for d_idx in sorted(self._daily):
             d = self._daily[d_idx]
             lh = d["lost_gpu_s"] / 3600.0
+            rb_d = d["rollback_gpu_s"]
             cum_l += lh
+            cum_rb += rb_d
             daily_rows.append({
                 "day_idx": int(d["day_idx"]), "xid_events": int(d["xid_events"]),
                 "job_interruptions": int(d["job_interruptions"]), "avoided_by_pm": int(d["avoided_by_pm"]),
-                "avoided_by_idle": int(d["avoided_by_idle"]), "lost_gpu_hours": lh, "cum_lost_gpu_hours": cum_l,
+                "avoided_by_idle": int(d["avoided_by_idle"]),
+                "rollback_gpu_s": rb_d, "cum_rollback_gpu_s": cum_rb, "lost_gpu_s": d["lost_gpu_s"],
+                "lost_gpu_hours": lh, "cum_lost_gpu_hours": cum_l,
                 "pm_gpu_hours": d["pm_gpu_s"] / 3600.0, "utilization": d["running_gpu_s"] / max(d["total_gpu_s"], 1.0),
             })
         return SimulationResult(c, summary, daily_rows, self.surge_frames, jcts, ge8)
@@ -1528,7 +1927,7 @@ def _advance_job(job: Job, elapsed_s: float) -> None:
 class RiskLabBloxEngine:
     def __init__(
         self, topology: TopologyFeed, jobs: Sequence[Job], fault_feed: FaultTapeFeed,
-        risk_feed: CSRRiskFeed | None, config: SimConfig, num_epochs: int,
+        risk_feed: CSRRiskFeed | DenseRiskFeed | None, config: SimConfig, num_epochs: int,
     ) -> None:
         self.topology = topology
         self.all_jobs = sorted(jobs, key=lambda j: (j.submit_time_s, j.job_id))
@@ -1542,6 +1941,12 @@ class RiskLabBloxEngine:
         self.cluster = FastClusterState(topology.num_gpus, topology.gpus_per_node)
         self.risk_buf = RiskFieldBuffers(topology.num_gpus, topology.gpus_per_node)
         self.ledger = LossLedger(config, topology.num_gpus)
+        self.solver_telemetry: Any = None
+        if config.solver_mode != "legacy_2opt":
+            if str(THIS_DIR) not in sys.path:
+                sys.path.insert(0, str(THIS_DIR))
+            from single_stage_solvers import SolverTelemetry
+            self.solver_telemetry = SolverTelemetry()
 
     def _expand_targets(self, ev: FaultEvent) -> list[int]:
         if not self.config.node_correlated_fault:
@@ -1568,6 +1973,7 @@ class RiskLabBloxEngine:
         queued: list[Job] = []
         recovering: list[Job] = []
         job_clock: dict[str, float] = {}
+        hit_events: list[dict[str, Any]] = []
         completed_cnt = job_cur = 0
         n_jobs = len(self.all_jobs)
 
@@ -1614,6 +2020,23 @@ class RiskLabBloxEngine:
                                     jo.checkpoint_rollback_gpu_s += rb_gs
                                     jo.restart_overhead_gpu_s += rs_gs
                                     jo.failure_lost_gpu_s += rb_gs + rs_gs
+                                    if t_f >= led.warmup_s:
+                                        hit_events.append({
+                                            "job_id": jo.job_id,
+                                            "gpu_demand": int(jo.gpu_demand),
+                                            "duration_s": float(jo.duration_s),
+                                            "launch_epoch": int(jo.last_launch_epoch),
+                                            "first_launch_epoch": int(jo.first_launch_epoch),
+                                            "hit_epoch": int(ep),
+                                            "onset_s": float(t_f),
+                                            "victim_gpu": int(tg),
+                                            "victim_node": int(tg // cl.gpus_per_node),
+                                            "xid_code": int(ev.xid_code),
+                                            "rollback_gpu_s": float(rb_gs),
+                                            "restart_gpu_s": float(rs_gs),
+                                            "launch_nodes": ",".join(str(n) for n in sorted({g // cl.gpus_per_node for g in jo.assigned_gpus})),
+                                            "launch_gpus": ",".join(str(g) for g in jo.assigned_gpus),
+                                        })
                                     for ag in jo.assigned_gpus:
                                         if ag != tg:
                                             sib_gpus.add(ag)
@@ -1690,21 +2113,35 @@ class RiskLabBloxEngine:
                 queued.append(jn)
                 job_cur += 1
 
-            # 5. Causal Top-100 Risk Snapshot (O(100))
-            snap = self.risk_feed.snapshot(ep)
-            self.risk_buf.update(snap, node_max_weight=cfg.node_risk_max_weight)
+            # 5. Causal Risk Snapshot / Buffer Update
+            if cfg.optimization_stage == "single_stage":
+                if isinstance(self.risk_feed, DenseRiskFeed):
+                    eff_dense = self.risk_feed.dense_epoch(ep)
+                    snap = self.risk_feed.snapshot(ep) if cfg.record_surge_frames else RiskSnapshot(ep, CSRRiskFeed._E_I32, CSRRiskFeed._E_F32, CSRRiskFeed._E_F32, None, None, CSRRiskFeed._E_U16)
+                else:
+                    snap = self.risk_feed.snapshot(ep)
+                    eff_dense = np.zeros(self.topology.num_gpus, dtype=np.float32)
+                    if len(snap.top_gpu_idx) and cfg.top_pct > 0.0:
+                        k_cut = min(self.topology.num_gpus, int(math.ceil(cfg.top_pct / 100.0 * self.topology.num_gpus)))
+                        keep = snap.top_rank <= k_cut
+                        if keep.any():
+                            eff_dense[snap.top_gpu_idx[keep]] = snap.top_fused_risk[keep]
+                self.risk_buf.update_single_stage(eff_dense, omega_node=(0.0 if cfg.junho_lexicographic else cfg.omega_node), node_agg=cfg.node_agg)
+                k_eff = 0
+            else:
+                snap = self.risk_feed.snapshot(ep)
+                self.risk_buf.update(snap, node_max_weight=cfg.node_risk_max_weight)
+                # 6. Stage 2-A: Resource-Constrained Passive PM / Drain (Legacy 2-Stage only)
+                k_eff, migrated, mig_s = apply_maintenance_policy(t_now, cl, snap, queued, running_by_id, cfg)
+                if migrated:
+                    for mj in migrated:
+                        job_clock.pop(mj.job_id, None)
+                        recovering.append(mj)
+                    if t_now >= led.warmup_s:
+                        led.ss_mig_n += len(migrated)
+                        led.ss_mig_s += mig_s
 
-            # 6. Stage 2-A: Resource-Constrained Passive PM / Drain
-            k_eff, migrated, mig_s = apply_maintenance_policy(t_now, cl, snap, queued, running_by_id, cfg)
-            if migrated:
-                for mj in migrated:
-                    job_clock.pop(mj.job_id, None)
-                    recovering.append(mj)
-                if t_now >= led.warmup_s:
-                    led.ss_mig_n += len(migrated)
-                    led.ss_mig_s += mig_s
-
-            # 7 & 8. Stage 1 (Blox Ordering + Optional Preemption) & Stage 2-B (Placement)
+            # 7 & 8. Job Ordering (+ Optional Preemption) & Single-Stage / Legacy Placement
             if queued:
                 ordered_q = blox_job_order(queued, cfg.scheduler, cfg.tiresias_quantum_s)
                 if cfg.preemption_mode != "none" and running_by_id:
@@ -1734,16 +2171,27 @@ class RiskLabBloxEngine:
                     ordered_q = blox_job_order(queued, cfg.scheduler, cfg.tiresias_quantum_s)
 
                 if cl.total_free_gpus > 0:
-                    launches = (
-                        place_consolidated_batch(cl, ordered_q)
-                        if cfg.placement_mode == "consolidated"
-                        else place_risk_weighted_batch(cl, ordered_q, self.risk_buf, cfg)
-                    )
+                    if cfg.optimization_stage == "single_stage" and cfg.placement_mode == "risk_weighted":
+                        launches, n_def = solve_single_stage_epoch(
+                            t_now, cl, ordered_q, self.risk_buf, cfg,
+                            epoch_idx=ep, telemetry=(self.solver_telemetry if t_now >= led.warmup_s else None),
+                        )
+                        if n_def and t_now >= led.warmup_s:
+                            led.ss_deferrals += n_def
+                    else:
+                        launches = (
+                            place_consolidated_batch(cl, ordered_q)
+                            if cfg.placement_mode == "consolidated"
+                            else place_risk_weighted_batch(cl, ordered_q, self.risk_buf, cfg)
+                        )
                     if launches:
                         l_ids = set()
                         for jo, _ in launches:
+                            jo.last_launch_epoch = ep
                             if jo.first_start_s < 0.0:
                                 jo.first_start_s = t_now
+                                jo.first_launch_epoch = ep
+                                jo.first_launch_gpus = jo.assigned_gpus
                             running_by_id[jo.job_id] = jo
                             job_clock[jo.job_id] = t_now
                             l_ids.add(jo.job_id)
@@ -1754,7 +2202,14 @@ class RiskLabBloxEngine:
 
         if self.fault_feed.compute_digest() != self.fault_feed.expected_digest:
             raise AssertionError("Passive Avoidance violation: FaultTape mutated during replay!")
-        return led.finalize(self.all_jobs, sim_end_s=self.num_epochs * dt)
+        res = led.finalize(self.all_jobs, sim_end_s=self.num_epochs * dt)
+        res.hit_events = hit_events
+        if self.solver_telemetry is not None:
+            res.summary["solver_mode"] = cfg.solver_mode
+            res.summary.update(self.solver_telemetry.to_summary_dict())
+        else:
+            res.summary["solver_mode"] = cfg.solver_mode
+        return res
 
 
 # =====================================================================
@@ -1772,12 +2227,11 @@ def build_policy_configs(
              checkpoint_interval_s=checkpoint_interval_s, restart_delay_s=restart_delay_s, load_scale=load_scale,
              warmup_hours=warmup_hours, max_hours=max_hours, drain_mode=drain_mode, preemption_mode=preemption_mode, seed=seed)
     cfgs = [
-        SimConfig(f"{prefix}_P1_Reactive_FIFO", "Reactive-FIFO", scheduler="fifo", risk_source="none", placement_mode="consolidated", pm_enabled=False, pm_budget_k=0, **c),
+        SimConfig(f"{prefix}_P1_Reactive_FIFO", "Reactive-FIFO", scheduler="fifo", risk_source="none", placement_mode="consolidated", pm_enabled=False, pm_budget_k=0, record_surge_frames=bool(surge_windows), surge_epoch_windows=surge_windows, **c),
         SimConfig(f"{prefix}_P2_Tiresias_Default", "Tiresias-Default", scheduler="tiresias2q", risk_source="none", placement_mode="consolidated", pm_enabled=False, pm_budget_k=0, record_surge_frames=bool(surge_windows), surge_epoch_windows=surge_windows, **c),
         SimConfig(f"{prefix}_P3_Temp_TopK{budget_k}", "Temp Top-K", scheduler="tiresias2q", risk_source="temp", placement_mode="consolidated", pm_enabled=True, pm_budget_k=budget_k, record_surge_frames=bool(surge_windows), surge_epoch_windows=surge_windows, **c),
         SimConfig(f"{prefix}_P4_Risk_Placement_Only", "Risk-Placement Only", scheduler="tiresias2q", risk_source="ml", placement_mode="risk_weighted", pm_enabled=False, pm_budget_k=0, **c),
         SimConfig(f"{prefix}_P5_Joint_Policy_K{budget_k}", "Joint Policy", scheduler="tiresias2q", risk_source="ml", placement_mode="risk_weighted", pm_enabled=True, pm_budget_k=budget_k, record_surge_frames=bool(surge_windows), surge_epoch_windows=surge_windows, **c),
-        SimConfig(f"{prefix}_P6_Oracle_TopK{budget_k}", "Oracle Top-K", scheduler="tiresias2q", risk_source="oracle", placement_mode="risk_weighted", pm_enabled=True, pm_budget_k=budget_k, record_surge_frames=bool(surge_windows), surge_epoch_windows=surge_windows, **c),
     ]
     if include_ablations:
         cfgs.extend([
@@ -1819,15 +2273,31 @@ def add_derived_baseline_metrics(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def run_suite(mode: str, risk_tape: Path | None, out_dir: Path, budget_k: int, seed: int, skip_temp: bool) -> None:
-    print(f"[Simulator] Loading 3-Tape bundle...", flush=True)
+def run_suite(
+    mode: str, risk_tape: Path | None, out_dir: Path, budget_k: int, seed: int, skip_temp: bool,
+    omega: float = 0.50, beta_risk: float = 0.50, lambda_pack: float = 1e-3, node_agg: str = "mean",
+    only_pcts: tuple[float, ...] | None = None,
+) -> None:
+    is_single_study = mode in ("param_study", "cutoff_study", "branch_compare", "algo_compare")
+    print(f"[Simulator] Loading 3-Tape bundle (prefer_full_scores={is_single_study})...", flush=True)
     t0 = time.perf_counter()
-    bundle = SimulatorDataBundle.load_from_disk(risk_tape, load_temp=not skip_temp)
+    bundle = SimulatorDataBundle.load_from_disk(
+        risk_tape, load_temp=(not skip_temp) and (not is_single_study), prefer_full_scores=is_single_study,
+    )
+    branch_feeds: dict[str, DenseRiskFeed] = {}
+    if mode == "branch_compare":
+        fp = bundle.input_paths.get("full_scores") or bundle.input_paths.get("risk_tape")
+        if fp is None or not fp.exists():
+            raise FileNotFoundError("branch_compare requires integrated_5step_full_scores_5m.parquet.")
+        print(f"[Simulator] Loading multi-branch scores (fused_risk, b1_risk, b2_risk) from {fp.name}...", flush=True)
+        branch_feeds, _, _, _ = load_multi_branch_dense_feeds(fp, bundle.topology, ("fused_risk", "b1_risk", "b2_risk"))
+        if bundle.dense_risk_feed is not None:
+            branch_feeds["fused_risk"] = bundle.dense_risk_feed
     print(
         f"[Simulator] Ready in {time.perf_counter()-t0:.1f}s | {bundle.topology.num_gpus} GPUs "
         f"({bundle.topology.num_nodes} nodes) | {bundle.num_epochs:,} epochs | "
         f"{bundle.job_feed.num_base_jobs:,} COMPLETED jobs | {len(bundle.fault_feed.events):,} XIDs | "
-        f"Temp={'OK' if bundle.temp_risk_feed else 'MISSING'}",
+        f"Dense={'OK' if bundle.dense_risk_feed else 'NO'} | Temp={'OK' if bundle.temp_risk_feed else 'SKIP'}",
         flush=True,
     )
 
@@ -1851,7 +2321,7 @@ def run_suite(mode: str, risk_tape: Path | None, out_dir: Path, budget_k: int, s
         for kv in (10, 20, 50, 100):
             if kv == budget_k and mode == "all":
                 continue
-            for pname, rsrc, pm in (("Temp Top-K", "temp", "consolidated"), ("Joint Policy", "ml", "risk_weighted"), ("Oracle Top-K", "oracle", "risk_weighted")):
+            for pname, rsrc, pm in (("Temp Top-K", "temp", "consolidated"), ("Joint Policy", "ml", "risk_weighted")):
                 configs.append(SimConfig(f"SENS_K{kv:03d}_{pname.replace(' ','_').replace('-','_')}", pname, scheduler="tiresias2q", risk_source=rsrc, placement_mode=pm, pm_enabled=True, pm_budget_k=kv, seed=seed))
         for cm in (5, 15, 30, 60):
             for rho in (0.0, 0.25, 0.5, 1.0):
@@ -1866,10 +2336,108 @@ def run_suite(mode: str, risk_tape: Path | None, out_dir: Path, budget_k: int, s
             SimConfig("ABL_Tiresias_BloxLAS_Preempt", "Tiresias-Default", scheduler="las", preemption_mode="blox_las", risk_source="none", placement_mode="consolidated", pm_enabled=False, pm_budget_k=0, seed=seed),
             SimConfig(f"ABL_Joint_GuardedPreempt_K{budget_k}", "Joint Policy", scheduler="las", preemption_mode="guarded", risk_source="ml", placement_mode="risk_weighted", pm_enabled=True, pm_budget_k=budget_k, seed=seed),
         ])
+    if mode == "param_study":
+        ss_base = dict(
+            optimization_stage="single_stage", risk_source="ml", placement_mode="risk_weighted",
+            pm_enabled=False, pm_budget_k=0, top_pct=100.0, node_agg=node_agg, seed=seed,
+        )
+        configs.extend([
+            SimConfig("PS_B0_Tiresias_OFF", "Tiresias-Default", scheduler="tiresias2q", optimization_stage="single_stage", risk_source="none", placement_mode="consolidated", top_pct=0.0, pm_enabled=False, pm_budget_k=0, seed=seed),
+            SimConfig("PS_B1_Junho_NonPreempt", "Junho-Style (Non-Preempt)", scheduler="tiresias2q", omega_node=0.0, beta_risk=0.0, lambda_pack=0.0, allow_deferral=False, junho_lexicographic=True, **ss_base),
+            SimConfig("PS_B2_Junho_Preempt", "Junho-Style (Preempt LAS)", scheduler="las", preemption_mode="guarded", preempt_overhead_s=300.0, omega_node=0.0, beta_risk=0.0, lambda_pack=0.0, allow_deferral=False, junho_lexicographic=True, **ss_base),
+            SimConfig("PS_S0_SingleStage_Default", "Single-Stage (Default)", scheduler="tiresias2q", omega_node=omega, beta_risk=beta_risk, lambda_pack=lambda_pack, allow_deferral=True, **ss_base),
+            SimConfig("PS_S1_SingleStage_Preempt", "Single-Stage (Preempt LAS)", scheduler="las", preemption_mode="guarded", preempt_overhead_s=300.0, omega_node=omega, beta_risk=beta_risk, lambda_pack=lambda_pack, allow_deferral=True, **ss_base),
+        ])
+        for wv in (0.0, 0.30, 0.80, 1.0):
+            if abs(wv - omega) < 1e-9:
+                continue
+            configs.append(SimConfig(f"PS_W{int(round(wv*100)):03d}", f"Single-Stage (w={wv:g})", scheduler="tiresias2q", omega_node=wv, beta_risk=beta_risk, lambda_pack=lambda_pack, allow_deferral=True, **ss_base))
+        configs.append(SimConfig("PS_W050_MaxAgg", "Single-Stage (max-agg)", scheduler="tiresias2q", optimization_stage="single_stage", risk_source="ml", placement_mode="risk_weighted", pm_enabled=False, pm_budget_k=0, top_pct=100.0, omega_node=omega, beta_risk=beta_risk, lambda_pack=lambda_pack, node_agg="max", allow_deferral=True, seed=seed))
+        for lp, tag in ((0.0, "0"), (1e-4, "1e4"), (1e-2, "1e2")):
+            if abs(lp - lambda_pack) < 1e-12:
+                continue
+            configs.append(SimConfig(f"PS_LP_{tag}", f"Single-Stage (lp={lp:g})", scheduler="tiresias2q", omega_node=omega, beta_risk=beta_risk, lambda_pack=lp, allow_deferral=True, **ss_base))
+        for bv, tag in ((0.0, "000_NoDefer"), (0.10, "010"), (2.0, "200")):
+            if abs(bv - beta_risk) < 1e-9:
+                continue
+            configs.append(SimConfig(f"PS_B{tag}", f"Single-Stage (beta={bv:g})", scheduler="tiresias2q", omega_node=omega, beta_risk=bv, lambda_pack=lambda_pack, allow_deferral=(bv > 0.0), **ss_base))
+    if mode == "cutoff_study":
+        if bundle.dense_risk_feed is None:
+            print("[Warn] Full 1,992-GPU parquet not detected; cutoff_study above 5% requires integrated_5step_full_scores_5m.parquet.", flush=True)
+        main_pcts = only_pcts if only_pcts else (0.0, 2.5, 5.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0)
+        for pct in main_pcts:
+            ptag = f"p{int(round(pct * 10)):04d}"
+            if pct <= 0.0:
+                configs.append(SimConfig(f"CS_MAIN_{ptag}", "Tiresias-Default", scheduler="tiresias2q", optimization_stage="single_stage", risk_source="none", placement_mode="consolidated", top_pct=0.0, omega_node=omega, beta_risk=beta_risk, lambda_pack=lambda_pack, node_agg=node_agg, pm_enabled=False, pm_budget_k=0, seed=seed))
+            else:
+                configs.append(SimConfig(f"CS_MAIN_{ptag}", f"Single-Stage Top-{pct:g}%", scheduler="tiresias2q", optimization_stage="single_stage", risk_source="ml", placement_mode="risk_weighted", top_pct=pct, omega_node=omega, beta_risk=beta_risk, lambda_pack=lambda_pack, node_agg=node_agg, allow_deferral=(beta_risk > 0.0), pm_enabled=False, pm_budget_k=0, seed=seed))
+        if not only_pcts:
+            # Junho-style comparator at Top-5% & Full 100%
+            for pct in (5.0, 100.0):
+                ptag = f"p{int(round(pct * 10)):04d}"
+                configs.append(SimConfig(f"CS_JUNHO_{ptag}", f"Junho-Style Top-{pct:g}%", scheduler="tiresias2q", optimization_stage="single_stage", risk_source="ml", placement_mode="risk_weighted", top_pct=pct, omega_node=0.0, beta_risk=0.0, lambda_pack=0.0, allow_deferral=False, junho_lexicographic=True, pm_enabled=False, pm_budget_k=0, seed=seed))
+            # 2D Interaction Cross-Check Grid: p% x (lambda_pack, omega)
+            for pct in (5.0, 10.0, 20.0, 100.0):
+                ptag = f"p{int(round(pct * 10)):04d}"
+                configs.extend([
+                    SimConfig(f"CS_IX_lp0_{ptag}", f"IX lp=0 Top-{pct:g}%", scheduler="tiresias2q", optimization_stage="single_stage", risk_source="ml", placement_mode="risk_weighted", top_pct=pct, omega_node=omega, beta_risk=beta_risk, lambda_pack=0.0, node_agg=node_agg, allow_deferral=(beta_risk > 0.0), pm_enabled=False, pm_budget_k=0, seed=seed),
+                    SimConfig(f"CS_IX_lp1e2_{ptag}", f"IX lp=1e-2 Top-{pct:g}%", scheduler="tiresias2q", optimization_stage="single_stage", risk_source="ml", placement_mode="risk_weighted", top_pct=pct, omega_node=omega, beta_risk=beta_risk, lambda_pack=1e-2, node_agg=node_agg, allow_deferral=(beta_risk > 0.0), pm_enabled=False, pm_budget_k=0, seed=seed),
+                    SimConfig(f"CS_IX_w0_{ptag}", f"IX w=0 Top-{pct:g}%", scheduler="tiresias2q", optimization_stage="single_stage", risk_source="ml", placement_mode="risk_weighted", top_pct=pct, omega_node=0.0, beta_risk=beta_risk, lambda_pack=lambda_pack, node_agg=node_agg, allow_deferral=(beta_risk > 0.0), pm_enabled=False, pm_budget_k=0, seed=seed),
+                ])
+    if mode == "branch_compare":
+        # Locked representative config: Single-Stage, Top-50% (+ 100% control), omega=0.5 max-agg, beta=0, lp=0.001
+        bc_kw = dict(
+            scheduler="tiresias2q", optimization_stage="single_stage", placement_mode="risk_weighted",
+            omega_node=omega, node_agg=node_agg, beta_risk=beta_risk, lambda_pack=lambda_pack,
+            allow_deferral=(beta_risk > 0.0), pm_enabled=False, pm_budget_k=0, seed=seed,
+        )
+        configs.append(SimConfig(
+            "BC_OFF", "Tiresias-Default", scheduler="tiresias2q", optimization_stage="single_stage",
+            risk_source="none", placement_mode="consolidated", top_pct=0.0, omega_node=omega, node_agg=node_agg,
+            beta_risk=beta_risk, lambda_pack=lambda_pack, allow_deferral=False, pm_enabled=False, pm_budget_k=0, seed=seed,
+        ))
+        for col, tag, label in (("b1_risk", "B1", "Branch 1"), ("b2_risk", "B2", "Branch 2"), ("fused_risk", "FUSION", "Fusion")):
+            if col in branch_feeds:
+                configs.append(SimConfig(f"BC_{tag}_p50", f"{label} Top-50%", risk_source=f"branch:{col}", top_pct=50.0, **bc_kw))
+        for col, tag, label in (("b1_risk", "B1", "Branch 1"), ("fused_risk", "FUSION", "Fusion")):
+            if col in branch_feeds:
+                configs.append(SimConfig(f"BC_{tag}_p100", f"{label} Top-100%", risk_source=f"branch:{col}", top_pct=100.0, **bc_kw))
+    if mode == "algo_compare":
+        # Track B: 4 Algorithms (Greedy / SA / Tabu / MILP, NO 2-Opt) x 3 Scenarios (+ 2 OFF baselines)
+        ac_base = dict(
+            scheduler="tiresias2q", optimization_stage="single_stage", risk_source="ml",
+            placement_mode="risk_weighted", use_2opt_refine=False, omega_node=omega, node_agg=node_agg,
+            beta_risk=beta_risk, lambda_pack=lambda_pack, allow_deferral=False, pm_enabled=False, pm_budget_k=0, seed=seed,
+        )
+        for s_tag, l_scale in (("S1_1x", 1.0), ("S2_25x", 2.5)):
+            configs.append(SimConfig(
+                f"AC_{s_tag}_OFF", "Tiresias-Default", scheduler="tiresias2q", optimization_stage="single_stage",
+                risk_source="none", placement_mode="consolidated", use_2opt_refine=False, top_pct=0.0,
+                load_scale=l_scale, omega_node=omega, node_agg=node_agg, beta_risk=0.0, lambda_pack=lambda_pack,
+                allow_deferral=False, pm_enabled=False, pm_budget_k=0, seed=seed,
+            ))
+        scenarios = (
+            ("S1_p50_1x", 50.0, 1.0, "Top-50% 1.0x"),
+            ("S2_p50_25x", 50.0, 2.5, "Top-50% 2.5x"),
+            ("S3_p100_1x", 100.0, 1.0, "Top-100% 1.0x"),
+        )
+        algos = (
+            ("greedy", "Greedy"),
+            ("sa", "SA"),
+            ("tabu", "Tabu"),
+            ("milp", "MILP"),
+        )
+        for s_tag, pct, l_scale, s_lbl in scenarios:
+            for sm, a_lbl in algos:
+                configs.append(SimConfig(
+                    f"AC_{s_tag}_{sm}", f"{a_lbl} ({s_lbl})",
+                    top_pct=pct, load_scale=l_scale, solver_mode=sm, **ac_base,
+                ))
 
     if bundle.temp_risk_feed is None:
         configs = [c for c in configs if c.risk_source != "temp"]
-        print("[Warn] TempRiskFeed unavailable; skipping Temp Top-K.", flush=True)
+        if not is_single_study:
+            print("[Warn] TempRiskFeed unavailable; skipping Temp Top-K.", flush=True)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     oracle_cache: dict[tuple[str, float, int], CSRRiskFeed] = {}
@@ -1881,9 +2449,15 @@ def run_suite(mode: str, risk_tape: Path | None, out_dir: Path, budget_k: int, s
         jobs = bundle.job_feed.make_jobs(cfg.checkpoint_interval_s, cfg.warmup_hours * 3600.0, cfg.load_scale, cfg.seed,
                                          cfg.max_hours * 3600.0 if cfg.max_hours is not None else None)
         if cfg.risk_source == "none":
-            rfeed = CSRRiskFeed.empty(bundle.num_epochs)
+            rfeed: CSRRiskFeed | DenseRiskFeed = CSRRiskFeed.empty(bundle.num_epochs)
         elif cfg.risk_source == "ml":
-            rfeed = bundle.ml_risk_feed
+            if cfg.optimization_stage == "single_stage" and bundle.dense_risk_feed is not None:
+                rfeed = bundle.dense_risk_feed.with_top_pct(cfg.top_pct)
+            else:
+                rfeed = bundle.ml_risk_feed
+        elif cfg.risk_source.startswith("branch:"):
+            bcol = cfg.risk_source.split(":", 1)[1]
+            rfeed = branch_feeds[bcol].with_top_pct(cfg.top_pct)
         elif cfg.risk_source == "temp":
             assert bundle.temp_risk_feed is not None
             rfeed = bundle.temp_risk_feed
@@ -1902,19 +2476,49 @@ def run_suite(mode: str, risk_tape: Path | None, out_dir: Path, budget_k: int, s
         save_run_manifest(rdir / "manifest.json", cfg, bundle.input_paths, res.summary)
         pd.DataFrame(res.daily_timeline).to_csv(rdir / "daily_timeline.csv", index=False)
         np.savez_compressed(rdir / "jcts.npz", all_jcts=res.job_jcts_all, ge8_jcts=res.job_jcts_ge8)
+        if mode == "branch_compare":
+            pd.DataFrame(res.hit_events).to_csv(rdir / "hit_events.csv", index=False)
+            gpn = bundle.topology.gpus_per_node
+            ss_jobs = [j for j in jobs if not j.in_warmup]
+            pd.DataFrame({
+                "job_id": [j.job_id for j in ss_jobs],
+                "gpu_demand": np.array([j.gpu_demand for j in ss_jobs], dtype=np.int32),
+                "duration_s": np.array([j.duration_s for j in ss_jobs], dtype=np.float32),
+                "first_launch_epoch": np.array([j.first_launch_epoch for j in ss_jobs], dtype=np.int32),
+                "first_launch_nodes": [",".join(str(n) for n in sorted({g // gpn for g in j.first_launch_gpus})) for j in ss_jobs],
+                "first_launch_gpus": [",".join(str(g) for g in j.first_launch_gpus) for j in ss_jobs],
+                "restart_count": np.array([j.restart_count for j in ss_jobs], dtype=np.int16),
+                "rollback_gpu_s": np.array([j.checkpoint_rollback_gpu_s for j in ss_jobs], dtype=np.float64),
+                "total_lost_gpu_s": np.array([j.failure_lost_gpu_s for j in ss_jobs], dtype=np.float64),
+                "jct_s": np.array([(j.completion_s - j.submit_time_s) if j.completion_s >= 0 else np.nan for j in ss_jobs], dtype=np.float64),
+            }).to_parquet(rdir / "job_outcomes.parquet", index=False)
         rows.append(res.summary)
         if cfg.record_surge_frames and res.surge_frames:
             replay_runs[cfg.run_id] = {"policy_name": cfg.policy_name, "summary": res.summary, "frames": res.surge_frames}
         s = res.summary
-        print(f"  [{cfg.run_id}] {s['wall_time_s']:5.1f}s | Lost={s['job_failure_lost_gpu_hours']:7.2f}h | "
+        extra_s = ""
+        if "solver_contention_epochs" in s and s["solver_mode"] != "legacy_2opt":
+            extra_s = f" | Cont={int(s['solver_contention_epochs']):5d} Imp={int(s['solver_improved_over_greedy']):4d} Avg={s['solver_ms_mean']:.2f}ms P95={s['solver_ms_p95']:.2f}ms"
+        print(f"  [{cfg.run_id}] {s['wall_time_s']:5.1f}s | Rollback={int(round(s['checkpoint_rollback_gpu_s'])):9,d} GPU-s "
+              f"(TotalLost={int(round(s['job_failure_lost_gpu_s'])):9,d}) | "
               f"Hits={s['active_xid_job_interruptions']:4d}(ge8:{s['large_job_interruptions_ge8']:3d}) | "
-              f"AvPM={s['avoided_xid_by_pm']:4d} Idle={s['avoided_xid_by_placement_idle']:4d} | "
-              f"MeanJCT={s['mean_jct_s']:7.1f}s | Util={s['gpu_utilization']:.3f}", flush=True)
+              f"MeanJCT={s['mean_jct_s']:8.3f}s{extra_s}", flush=True)
 
     sum_path = out_dir / ("summary_smoke.csv" if mode == "smoke" else "summary_all_runs.csv")
     new_df = pd.DataFrame(rows)
+    if mode in ("param_study", "cutoff_study", "branch_compare", "algo_compare"):
+        study_csv = out_dir / f"summary_{mode}.csv"
+        if only_pcts and study_csv.exists():
+            prev_s = pd.read_csv(study_csv)
+            merged_s = pd.concat([prev_s[~prev_s["run_id"].isin(new_df["run_id"])], new_df], ignore_index=True)
+            study_df = add_derived_baseline_metrics(merged_s)
+        else:
+            study_df = add_derived_baseline_metrics(new_df)
+        study_df.to_csv(study_csv, index=False)
+        print(f"\n[Done] Study summary ({len(study_df)} runs) -> {study_csv}", flush=True)
     if sum_path.exists() and mode != "smoke":
         old_df = pd.read_csv(sum_path)
+        old_df = old_df[~old_df["run_id"].str.contains("Oracle", na=False)]
         comb = pd.concat([old_df[~old_df["run_id"].isin(new_df["run_id"])], new_df], ignore_index=True)
     else:
         comb = new_df
@@ -1979,7 +2583,7 @@ def generate_all_reports(out_dir: Path) -> None:
         # Fig 2: JCT CDF & Fig 6: 63-day Timeline
         fig, ax = plt.subplots(1, 2, figsize=(14, 5.2))
         ok = False
-        for pol in ("Reactive-FIFO", "Tiresias-Default", "Temp Top-K", "Risk-Placement Only", "Joint Policy", "Oracle Top-K"):
+        for pol in ("Reactive-FIFO", "Tiresias-Default", "Temp Top-K", "Risk-Placement Only", "Joint Policy"):
             sub = main_df[main_df["policy_name"] == pol]
             if sub.empty:
                 continue
@@ -1998,7 +2602,7 @@ def generate_all_reports(out_dir: Path) -> None:
 
         fig, a1 = plt.subplots(figsize=(13.5, 5.2))
         a2, drawn = a1.twinx(), False
-        for pol in ("Reactive-FIFO", "Tiresias-Default", "Temp Top-K", "Risk-Placement Only", "Joint Policy", "Oracle Top-K"):
+        for pol in ("Reactive-FIFO", "Tiresias-Default", "Temp Top-K", "Risk-Placement Only", "Joint Policy"):
             sub = main_df[main_df["policy_name"] == pol]
             if sub.empty: continue
             tp = out_dir / "runs" / str(sub.iloc[0]["run_id"]) / "daily_timeline.csv"
@@ -2018,7 +2622,7 @@ def generate_all_reports(out_dir: Path) -> None:
             & (df["checkpoint_interval_s"] == 1800.0) & (df["restart_delay_s"] == 600.0) & (df["preemption_mode"] == "none") & (df["faults_enabled"])]
     if len(sk.loc[sk["pm_enabled"], "pm_budget_k"].unique()) >= 2:
         fig, ax = plt.subplots(1, 2, figsize=(13.5, 5.2))
-        for pol in ("Temp Top-K", "Joint Policy", "Oracle Top-K"):
+        for pol in ("Temp Top-K", "Joint Policy"):
             p = sk[sk["policy_name"] == pol].sort_values("pm_budget_k")
             if not p.empty:
                 c = POLICY_COLORS.get(pol, "#2563eb")
@@ -2033,7 +2637,7 @@ def generate_all_reports(out_dir: Path) -> None:
     t3 = df[df["node_correlated_fault"] & df["faults_enabled"]]
     if not t2.empty or not t3.empty:
         fig, ax = plt.subplots(1, 2, figsize=(14, 5.2))
-        for pol in ("Tiresias-Default", "Temp Top-K", "Risk-Placement Only", "Joint Policy", "Oracle Top-K"):
+        for pol in ("Tiresias-Default", "Temp Top-K", "Risk-Placement Only", "Joint Policy"):
             p = t2[t2["policy_name"] == pol].drop_duplicates("rho_43").sort_values("rho_43")
             if not p.empty:
                 ax[0].plot(p["rho_43"], p["job_failure_lost_gpu_hours"], marker="o", lw=2, color=POLICY_COLORS.get(pol, "#2563eb"), label=pol)
@@ -2175,7 +2779,42 @@ def run_self_check() -> None:
     of = build_oracle_risk_feed(ff_o, 10)
     assert list(of.snapshot(0).top_gpu_idx) == [12, 5] and list(of.snapshot(2).top_gpu_idx) == [5]
     print("  [PASS] 7. Oracle 24h Lookahead Exact Ordering", flush=True)
-    print("\n[Self-Check] ALL 7 invariant checks PASSED!", flush=True)
+
+    # 8. DenseRiskFeed Top-p% Slicing & Vectorized Single-Stage RiskFieldBuffers
+    fmat = np.tile(np.linspace(1.0, 0.01, 16, dtype=np.float32), (10, 1))
+    rmat = np.tile(np.arange(1, 17, dtype=np.uint16), (10, 1))
+    dfeed = DenseRiskFeed(fmat, rmat, top_pct=100.0)
+    assert int((dfeed.with_top_pct(0.0).dense_epoch(0) > 0).sum()) == 0
+    assert int((dfeed.with_top_pct(25.0).dense_epoch(0) > 0).sum()) == 4
+    assert int((dfeed.with_top_pct(100.0).dense_epoch(0) > 0).sum()) == 16
+    rb_s = RiskFieldBuffers(16, 8)
+    rb_s.update_single_stage(dfeed.dense_epoch(0), omega_node=0.5, node_agg="mean")
+    expected_n0 = float(fmat[0, :8].mean())
+    assert abs(float(rb_s.combined_gpu_risk[0]) - (0.5 * float(fmat[0, 0]) + 0.5 * expected_n0)) < 1e-6
+    print("  [PASS] 8. DenseRiskFeed Top-p% Slicing & Vectorized Single-Stage Buffers", flush=True)
+
+    # 9. Single-Stage Linear Solver: Avoidance, Soft Deferral + Anti-Starvation, Junho Comparator
+    ff_ss = FaultTapeFeed((FaultEvent(0, 0, 450.0, 2, 0, 0, 31, True, False),), 0, 20)
+    # Node 0 risky (0.9), Node 1 clean (0.0) -> Single-Stage picks Node 1 and avoids XID on GPU 0
+    fmat2 = np.zeros((20, 16), dtype=np.float32)
+    fmat2[:, :8] = 0.90
+    rmat2 = np.tile(np.arange(1, 17, dtype=np.uint16), (20, 1))
+    df2 = DenseRiskFeed(fmat2, rmat2, top_pct=100.0)
+    cfg_ss = SimConfig("ss", "Single-Stage", optimization_stage="single_stage", risk_source="ml", placement_mode="risk_weighted", top_pct=100.0, omega_node=0.5, beta_risk=0.5, lambda_pack=1e-3, warmup_hours=0.0)
+    res_ss = RiskLabBloxEngine(topo2, [Job("ss8", 0.0, 1200.0, 8, checkpoint_interval_s=300.0)], ff_ss, df2, cfg_ss, 20).run()
+    assert res_ss.summary["active_xid_job_interruptions"] == 0 and res_ss.summary["completed_jobs"] == 1
+    # Soft Deferral when ALL GPUs risky (0.9) with high beta_risk -> defers at t=0 then launches via anti-starvation aging
+    fmat_all = np.full((30, 16), 0.90, dtype=np.float32)
+    df_all = DenseRiskFeed(fmat_all, np.tile(np.arange(1, 17, dtype=np.uint16), (30, 1)), top_pct=100.0)
+    cfg_def = SimConfig("sd", "Single-Stage", optimization_stage="single_stage", risk_source="ml", placement_mode="risk_weighted", top_pct=100.0, omega_node=0.5, beta_risk=0.5, lambda_pack=1e-3, allow_deferral=True, checkpoint_interval_s=600.0, warmup_hours=0.0)
+    res_def = RiskLabBloxEngine(topo2, [Job("def1", 0.0, 300.0, 1, checkpoint_interval_s=600.0)], FaultTapeFeed((), 0, 30), df_all, cfg_def, 30).run()
+    assert res_def.summary["soft_deferral_count"] >= 1 and res_def.summary["completed_jobs"] == 1
+    # Junho comparator runs cleanly with zero deferrals
+    cfg_jh = SimConfig("jh", "Junho-Style", optimization_stage="single_stage", risk_source="ml", placement_mode="risk_weighted", top_pct=100.0, omega_node=0.0, beta_risk=0.0, lambda_pack=0.0, allow_deferral=False, junho_lexicographic=True, warmup_hours=0.0)
+    res_jh = RiskLabBloxEngine(topo2, [Job("jh8", 0.0, 1200.0, 8, checkpoint_interval_s=300.0)], ff_ss, df2, cfg_jh, 20).run()
+    assert res_jh.summary["active_xid_job_interruptions"] == 0 and res_jh.summary["soft_deferral_count"] == 0
+    print("  [PASS] 9. Single-Stage Linear Solver, Soft Deferral Aging & Junho Comparator", flush=True)
+    print("\n[Self-Check] ALL 9 invariant checks PASSED!", flush=True)
 
 
 # =====================================================================
@@ -2183,12 +2822,17 @@ def run_self_check() -> None:
 # =====================================================================
 def main() -> None:
     parser = argparse.ArgumentParser(description="Full-Scale Blox + RiskLab Simulator (Single-File)")
-    parser.add_argument("--self-check", action="store_true", help="Run 7 invariant unit tests and exit")
+    parser.add_argument("--self-check", action="store_true", help="Run 9 invariant unit tests and exit")
     parser.add_argument("--audit", action="store_true", help="Run Phase 0 real-data schema & load audit")
-    parser.add_argument("--mode", choices=["smoke", "main", "tracks", "sensitivity", "all"], default="main")
+    parser.add_argument("--mode", choices=["smoke", "main", "tracks", "sensitivity", "param_study", "cutoff_study", "branch_compare", "algo_compare", "all"], default="main")
     parser.add_argument("--risk-tape", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, default=PROJECT_ROOT / "outputs" / "simulator")
     parser.add_argument("--budget-k", type=int, default=50)
+    parser.add_argument("--omega", type=float, default=0.50, help="Single-Stage node spillover weight omega in [0,1]")
+    parser.add_argument("--beta-risk", type=float, default=0.50, help="Single-Stage expected risk weight / Soft Deferral scale")
+    parser.add_argument("--lambda-pack", type=float, default=1e-3, help="Single-Stage linear node-fragmentation penalty")
+    parser.add_argument("--node-agg", choices=["mean", "max"], default="mean")
+    parser.add_argument("--only-pcts", type=str, default=None, help="Comma-separated Top-p list for incremental cutoff_study (e.g. 40,60,70,80,90)")
     parser.add_argument("--seed", type=int, default=20261119)
     parser.add_argument("--skip-temp", action="store_true")
     args = parser.parse_args()
@@ -2199,7 +2843,12 @@ def main() -> None:
     if args.audit:
         run_phase0_audit(args.risk_tape, args.out_dir)
         return
-    run_suite(args.mode, args.risk_tape, args.out_dir, args.budget_k, args.seed, args.skip_temp)
+    only_pcts = tuple(float(x.strip()) for x in args.only_pcts.split(",") if x.strip()) if args.only_pcts else None
+    run_suite(
+        args.mode, args.risk_tape, args.out_dir, args.budget_k, args.seed, args.skip_temp,
+        omega=args.omega, beta_risk=args.beta_risk, lambda_pack=args.lambda_pack, node_agg=args.node_agg,
+        only_pcts=only_pcts,
+    )
 
 
 if __name__ == "__main__":

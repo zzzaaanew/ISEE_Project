@@ -1,0 +1,4 @@
+scope,total_jobs,same_nodes_jobs,same_nodes_pct,diff_nodes_jobs,diff_nodes_pct,diff_zero_loss_jobs,diff_zero_loss_pct_of_diff,diff_nonzero_jobs,fusion_won_jobs,fusion_won_saved_rb_gpu_s,b1_won_jobs,b1_won_saved_rb_gpu_s,both_hit_diff_jobs,both_hit_net_saved_rb_gpu_s,same_nodes_hit_jobs,same_nodes_net_saved_rb_gpu_s,total_net_saved_rb_gpu_s
+All Jobs,137295,4327,3.15160785170618,132968,96.84839214829383,132943,99.98119848384573,25,16,238800.0,6,213600.0,3,0.0,1,0.0,25200.0
+Small (<8 GPU),119368,3141,2.631358488036995,116227,97.368641511963,116224,99.99741884415842,3,2,6000.0,1,4800.0,0,0.0,0,0.0,1200.0
+Large Gang (>=8 GPU),17927,1186,6.615719306074636,16741,93.38428069392536,16719,99.86858610596738,22,14,232800.0,5,208800.0,3,0.0,1,0.0,24000.0

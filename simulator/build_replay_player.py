@@ -2,7 +2,7 @@
 
 Upgrades the 2026-10-17 100-GPU player to full 249-node (1,992-GPU) cluster scale:
 - Top bar: Play / Step / Speed controls + Top-4 real XID Surge Wave instant jump buttons.
-- Side-by-side comparison of Tiresias-Default vs Temp Top-K vs Joint Policy vs Oracle Top-K.
+- Side-by-side comparison of Reactive-FIFO vs Tiresias-Default vs Temp Top-K vs Joint Policy (Proposed).
 - 249-node compact cluster heatmap + Top-16 hotspot 8-GPU node zoom-in view.
 - Click any GPU cell to inspect live `fused_risk`, `b1_risk`, `b2_risk`, `risk_rank`,
   3-Zone classification (Zone 1 PM / Zone 2 Warning / Zone 3 Clean), and running Job ID.
@@ -142,16 +142,22 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <script>
 const BUNDLE = __BUNDLE_JSON__;
 const STATE_NAMES = ["AVAILABLE", "RUNNING", "DRAINING", "MAINTENANCE", "FAILED_HARD", "SOFT_RESET"];
-const runIds = Object.keys(BUNDLE.runs);
+const PLAYER_POLICY_ORDER = ["Reactive-FIFO", "Tiresias-Default", "Temp Top-K", "Joint Policy"];
+const runIds = Object.keys(BUNDLE.runs)
+  .filter(rid => !rid.includes("Oracle") && PLAYER_POLICY_ORDER.includes(BUNDLE.runs[rid].policy_name))
+  .sort((a, b) => PLAYER_POLICY_ORDER.indexOf(BUNDLE.runs[a].policy_name) - PLAYER_POLICY_ORDER.indexOf(BUNDLE.runs[b].policy_name));
 const selL = document.getElementById("sel-left");
 const selR = document.getElementById("sel-right");
 runIds.forEach((rid, i) => {
-  const lbl = `${BUNDLE.runs[rid].policy_name} (${rid})`;
-  selL.add(new Option(lbl, rid, i === 0, i === 0));
-  const isJoint = rid.includes("Joint") || i === runIds.length - 1;
-  selR.add(new Option(lbl, rid, isJoint, isJoint));
+  const pName = BUNDLE.runs[rid].policy_name;
+  const tag = pName === "Joint Policy" ? " (Proposed)" : "";
+  const lbl = `${i + 1}. ${pName}${tag}`;
+  const isDefaultLeft = pName === "Tiresias-Default" || (i === 0 && !runIds.some(r => BUNDLE.runs[r].policy_name === "Tiresias-Default"));
+  const isDefaultRight = pName === "Joint Policy" || i === runIds.length - 1;
+  selL.add(new Option(lbl, rid, isDefaultLeft, isDefaultLeft));
+  selR.add(new Option(lbl, rid, isDefaultRight, isDefaultRight));
 });
-if (runIds.length > 1 && selL.value === selR.value) selR.selectedIndex = 1;
+if (runIds.length > 1 && selL.value === selR.value) selR.selectedIndex = runIds.length - 1;
 
 const baseFrames = BUNDLE.runs[runIds[0]].frames || [];
 const scrubber = document.getElementById("scrubber");

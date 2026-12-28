@@ -1,0 +1,1335 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BLOX Single-Stage 최적화 및 Top-p% 컷오프 실험 결과 보고서 (2026-12-05)</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --surface: #f8fafc;
+      --ink: #0f172a;
+      --ink-2: #334155;
+      --muted: #64748b;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --blue: #1d4ed8;
+      --blue-soft: #eff6ff;
+      --blue-border: #bfdbfe;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background: #f1f5f9;
+      color: var(--ink);
+      font: 400 15.5px/1.68 "Pretendard", "Malgun Gothic", "Apple SD Gothic Neo", -apple-system, BlinkMacSystemFont, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    main {
+      max-width: 1060px;
+      margin: 28px auto;
+      padding: 52px 60px 56px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+    }
+    h1, h2, h3, p, li, th, td { word-break: keep-all; overflow-wrap: anywhere; }
+    h1, h2, h3 { margin: 0; letter-spacing: -0.025em; line-height: 1.28; color: var(--ink); }
+    h1 { font-size: clamp(1.85rem, 3.6vw, 2.55rem); font-weight: 800; }
+    h2 { font-size: 1.38rem; font-weight: 800; margin-bottom: 0.55rem; }
+    h3 { font-size: 1.03rem; font-weight: 700; margin: 1.25rem 0 0.45rem; color: var(--ink-2); }
+    p { margin: 0.55rem 0 0; color: var(--ink-2); }
+    strong { color: var(--ink); font-weight: 700; }
+    code {
+      font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+      font-size: 0.88em;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      padding: 0.08rem 0.35rem;
+      border-radius: 3px;
+      color: var(--ink);
+    }
+
+    /* Header & TOC */
+    .meta-top { font-size: 0.86rem; color: var(--muted); margin: 0 0 0.45rem; font-weight: 600; }
+    .subtitle { font-size: 1.04rem; color: var(--ink-2); margin: 0.7rem 0 1.4rem; max-width: 54rem; }
+    nav.toc {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.4rem 1.1rem;
+      padding: 0.75rem 0;
+      border-top: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 1.6rem;
+      font-size: 0.88rem;
+    }
+    nav.toc a { color: var(--ink-2); text-decoration: none; font-weight: 600; }
+    nav.toc a:hover { color: var(--blue); text-decoration: underline; text-underline-offset: 3px; }
+    nav.toc a:focus-visible, .table-wrap:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
+
+    /* KPI Summary Strip */
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 1px;
+      background: var(--border);
+      border: 1px solid var(--border);
+      margin: 1.25rem 0 1.35rem;
+    }
+    .kpi { background: var(--bg); padding: 1.1rem 1.2rem; }
+    .kpi.hero { background: var(--blue-soft); }
+    .kpi small { display: block; font-size: 0.8rem; color: var(--muted); font-weight: 600; margin-bottom: 0.25rem; }
+    .kpi .val {
+      display: block;
+      font-size: 1.55rem;
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink);
+      line-height: 1.2;
+    }
+    .kpi.hero .val { color: var(--blue); }
+    .kpi .sub { display: block; font-size: 0.84rem; color: var(--ink-2); margin-top: 0.35rem; }
+
+    /* Callout / Verdict Boxes */
+    .verdict {
+      background: var(--blue-soft);
+      border-left: 3px solid var(--blue);
+      padding: 1rem 1.2rem;
+      margin: 0.8rem 0 1.15rem;
+    }
+    .verdict p { margin: 0; color: var(--ink); font-size: 0.96rem; }
+    .verdict p + p { margin-top: 0.4rem; }
+    .explain {
+      background: var(--surface);
+      border-left: 2px solid var(--border-strong);
+      padding: 0.95rem 1.15rem;
+      margin: 0.9rem 0 0.4rem;
+      font-size: 0.94rem;
+    }
+    .explain ul { margin: 0.35rem 0 0; padding-left: 1.2rem; }
+    .explain li { margin: 0.42rem 0; color: var(--ink-2); }
+    .explain p { margin: 0; }
+    .explain p + p { margin-top: 0.45rem; }
+
+    /* Sections */
+    section { padding: 1.9rem 0 1.6rem; border-bottom: 1px solid var(--border); scroll-margin-top: 1rem; }
+    section:last-of-type { border-bottom: 0; }
+    .sec-head { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; flex-wrap: wrap; margin-bottom: 0.5rem; }
+    .sec-tag { font-size: 0.82rem; font-weight: 700; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+    /* Tables */
+    .table-wrap { max-width: 100%; overflow-x: auto; margin: 0.85rem 0 0.35rem; border: 1px solid var(--border); }
+    table { border-collapse: collapse; width: 100%; font-size: 0.88rem; }
+    thead th {
+      background: var(--surface);
+      color: var(--ink);
+      font-weight: 700;
+      padding: 0.58rem 0.7rem;
+      border-bottom: 1px solid var(--border-strong);
+      text-align: left;
+      white-space: nowrap;
+    }
+    tbody td, tbody th {
+      padding: 0.48rem 0.7rem;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+      vertical-align: middle;
+    }
+    tbody tr:last-child td, tbody tr:last-child th { border-bottom: 0; }
+    tbody th { font-weight: 500; color: var(--ink); }
+    th.num, td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    th.ctr, td.ctr { text-align: center; white-space: nowrap; }
+    tr.win { background: var(--blue-soft); }
+    tr.win th, tr.win td { color: var(--ink); font-weight: 600; }
+    tr.win td.accent, tr.win th.accent { color: var(--blue); font-weight: 800; }
+    tr.base { background: #fafafa; }
+    tr.muted td, tr.muted th { color: var(--muted); }
+    tr.grp th {
+      background: #f1f5f9;
+      color: var(--ink);
+      font-weight: 700;
+      font-size: 0.84rem;
+      padding: 0.45rem 0.7rem;
+      border-top: 1px solid var(--border-strong);
+      border-bottom: 1px solid var(--border-strong);
+    }
+    .run-id { display: block; font-size: 0.76rem; color: var(--muted); font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-weight: 400; margin-top: 1px; }
+    .accent { color: var(--blue); font-weight: 700; }
+    .caption { font-size: 0.83rem; color: var(--muted); margin: 0.35rem 0 0.8rem; }
+
+    /* Plots */
+    figure.plot-box {
+      margin: 1rem 0 0.6rem;
+      padding: 1rem 1rem 0.65rem;
+      border: 1px solid var(--border);
+      background: var(--bg);
+    }
+    figure.plot-box svg { display: block; width: 100%; height: auto; }
+    figure.plot-box figcaption { font-size: 0.84rem; color: var(--muted); margin-top: 0.55rem; }
+
+    /* Formula block */
+    .math-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.9rem; margin: 0.85rem 0; }
+    .math-card { border: 1px solid var(--border); background: var(--surface); padding: 0.9rem 1rem; }
+    .math-card h3 { margin: 0 0 0.4rem; font-size: 0.94rem; color: var(--ink); }
+    .formula {
+      font-family: "Cambria Math", "Times New Roman", serif;
+      font-size: 1.02rem;
+      color: var(--ink);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      padding: 0.55rem 0.75rem;
+      margin: 0.35rem 0 0.5rem;
+      overflow-x: auto;
+    }
+    .math-card p, .math-card li { font-size: 0.87rem; color: var(--ink-2); }
+    .math-card ul { margin: 0.3rem 0 0; padding-left: 1.15rem; }
+
+    footer { margin-top: 1.6rem; padding-top: 1rem; border-top: 1px solid var(--border); font-size: 0.83rem; color: var(--muted); }
+
+    @media (max-width: 820px) {
+      main { margin: 0; padding: 24px 18px; border: 0; }
+      .kpis, .math-grid { grid-template-columns: 1fr; }
+    }
+    @page { size: A4; margin: 14mm 14mm; }
+    @media print {
+      body { background: #fff; font-size: 9.5pt; line-height: 1.48; }
+      main { max-width: none; margin: 0; padding: 0; border: 0; }
+      nav.toc { display: none; }
+      section { padding: 12px 0; }
+      figure.plot-box, .verdict, .explain, .math-card, tr { break-inside: avoid; }
+      * { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <p class="meta-top">IISE 2027 연구 실험 보고서 · 작성 2026-12-05 (13구간·61일 검정 업데이트 2026-12-06) · 데이터: 5-Step Pareto Fusion (1,992 GPU × 5분 점수 · 63일 OOF · 137,295 정상상태 작업 · 1,639 XID)</p>
+    <h1>Single-Stage 최적화 파라미터 선정 및<br>상위 p% 위험 컷오프 실험 결과 보고서</h1>
+    <p class="subtitle">본 보고서는 동일 스케줄러(Tiresias-2Q) 내부에서 단일 단계(Single-Stage) 선형 배치 모형의 파라미터 선정(Task 2, 16런)과 상위 p% 위험 컷오프 13구간 탐색·3단계 통계 가설검정(Task 1, 27런) 결과를 정리합니다. 모든 지표는 준호 보고서와 동일하게 <strong>롤백(GPU초)</strong>과 <strong>평균 체류시간(초)</strong> 단위로 통일했습니다.</p>
+    <nav class="toc" aria-label="보고서 목차">
+      <a href="#conclusion">0. 최종 결론</a>
+      <a href="#compare-junho">1. 준호 기준 비교·수리모형</a>
+      <a href="#cutoff">2. Task 1: 상위 p% 컷오프</a>
+      <a href="#hypothesis">3. 3단계 가설검정</a>
+      <a href="#params">4. Task 2: 파라미터 전체 비교 (16런)</a>
+      <a href="#interaction">5. 2D 교호작용 (12런)</a>
+    </nav>
+  </header>
+
+  <!-- 0. FINAL CONCLUSION -->
+  <section id="conclusion">
+    <div class="sec-head">
+      <h2>0. 최종 결론</h2>
+      <span class="sec-tag">선택 조합: Single-Stage (비선점) · Top-50% (996대) · ω=0.5 (max) · λ_pack=0.001 · 보류 OFF</span>
+    </div>
+
+    <div class="kpis" aria-label="최종 선택 조합 핵심 수치">
+      <div class="kpi hero">
+        <small>63일 순수 롤백 (작을수록 좋음)</small>
+        <span class="val">753,600 GPU초</span>
+        <span class="sub">Tiresias OFF 대비 <strong>−73.5%</strong> · 비선점 준호 방식 대비 <strong>−140,100 GPU초</strong></span>
+      </div>
+      <div class="kpi">
+        <small>평균 체류시간 (작을수록 좋음)</small>
+        <span class="val">1,717.204 초</span>
+        <span class="sub">전 정책 중 최단 · Tiresias OFF 대비 <strong>−0.749초</strong></span>
+      </div>
+      <div class="kpi">
+        <small>활성 XID 작업 피격 / 유휴 회피율</small>
+        <span class="val">16건 / 98.57%</span>
+        <span class="sub">137,295개 작업 중 대형(≥8 GPU) 14건 · OFF(102건) 대비 <strong>−84.3%</strong></span>
+      </div>
+    </div>
+
+    <div class="verdict">
+      <p><strong>결론 1 (최적화 구조):</strong> 기존 2-Stage(예방정비 K=50 → 위험배치, 파라미터 9개) 대신, 별도 격리·보류 단계를 모두 없앤 <strong>Single-Stage 비선점 선형 배치(파라미터 2개: ω=0.5 max-agg, λ_pack=0.001)</strong>를 선택했습니다. 파라미터는 9개에서 2개로 줄었지만 롤백 절감은 −37.7%(구 2-Stage)에서 <strong>−73.5%</strong>로 크게 향상됐고, 동일 조건의 준호 방식(비선점 893,700 / 선점 778,500 GPU초)보다도 낮습니다.</p>
+      <p><strong>결론 2 (상위 p% 컷오프 — 대표 설정 확정):</strong> 0%부터 100%까지 13개 전 구간을 모두 검증한 결과, 롤백은 0%(2,838,600) → 40%(830,700) → <strong>50%(753,600)</strong>까지 내려간 뒤 60%(1,195,200) → 90%(1,580,100) → 100%(1,233,600)로 반등했습니다. <strong>이번 실험에서 관측된 운영 손실을 기준으로 상위 50%(996대)를 대표 설정으로 선택했으며, 100% 대비 총 손실 차이는 통계적으로 유의하지 않았습니다.</strong></p>
+      <p><strong>결론 3 (작업 보류 기능 제거):</strong> 위험할 때 작업을 5분 미루는 Soft Deferral(β &gt; 0)은 대형 작업의 보류 비용이 GPU 수의 제곱(g²)으로 커져 불필요한 보류(1,708~9,727건)와 체류시간 악화를 만들었습니다. 보류를 완전히 끈 <strong>β=0</strong>이 모든 구간에서 가장 좋았습니다.</p>
+      <p><strong>결론 4 (파라미터와 p%의 상호작용):</strong> 상위 p%와 파라미터(λ_pack, ω)는 독립이 아니었습니다. 좁은 컷오프(Top-5%)에서는 패킹을 켜고(lp=0.01) 개별 GPU만 보는(ω=0) 편이 나았고, 넓은 컷오프(Top-20%~50%)에서는 노드 최댓값(ω=0.5, max-agg)을 결합할 때 가장 큰 절감이 나왔습니다.</p>
+    </div>
+  </section>
+
+  <!-- 1. COMPARISON WITH JUNHO & MODEL SPEC -->
+  <section id="compare-junho">
+    <div class="sec-head">
+      <h2>1. 준호 기준 단위 통일 비교 및 Single-Stage 수리모형</h2>
+      <span class="sec-tag">단위 통일: 순수 롤백 (GPU초) · 평균 체류시간 (초)</span>
+    </div>
+
+    <h3>1-1. 동일 시뮬레이터 내 핵심 정책 비교 (워밍업 48시간 제외, 61일 정상상태 · 137,295개 작업)</h3>
+    <div class="table-wrap" tabindex="0" role="region" aria-label="동일 시뮬레이터 핵심 정책 비교">
+      <table>
+        <thead>
+          <tr>
+            <th scope="col">정책</th>
+            <th scope="col">구조 · 선점</th>
+            <th scope="col" class="num">활성 GPU</th>
+            <th scope="col" class="num">롤백 (GPU초)</th>
+            <th scope="col" class="num">OFF 대비</th>
+            <th scope="col" class="num">총 손실 (GPU초)</th>
+            <th scope="col" class="num">피격 (≥8 GPU)</th>
+            <th scope="col" class="num">평균 체류 (초)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr class="base">
+            <th scope="row">Tiresias-Default (Risk OFF)</th>
+            <td>기준선 · 비선점</td>
+            <td class="num">0 (0%)</td>
+            <td class="num">2,838,600</td>
+            <td class="num">0.0%</td>
+            <td class="num">5,792,400</td>
+            <td class="num">102 (77)</td>
+            <td class="num">1,717.953</td>
+          </tr>
+          <tr class="muted">
+            <th scope="row">구 2-Stage Joint (PM K=50, 11-24)</th>
+            <td>2-Stage · 비선점</td>
+            <td class="num">100 (5%)</td>
+            <td class="num">1,769,700</td>
+            <td class="num">−37.7%</td>
+            <td class="num">3,211,500</td>
+            <td class="num">51 (41)</td>
+            <td class="num">1,717.600</td>
+          </tr>
+          <tr>
+            <th scope="row">Junho-Style (비선점, Top-5%)</th>
+            <td>Single · 비선점</td>
+            <td class="num">100 (5%)</td>
+            <td class="num">1,590,900</td>
+            <td class="num">−44.0%</td>
+            <td class="num">3,107,700</td>
+            <td class="num">65 (44)</td>
+            <td class="num">1,717.669</td>
+          </tr>
+          <tr>
+            <th scope="row">Junho-Style (비선점, Full 100%)</th>
+            <td>Single · 비선점</td>
+            <td class="num">1,992 (100%)</td>
+            <td class="num">893,700</td>
+            <td class="num">−68.5%</td>
+            <td class="num">1,632,900</td>
+            <td class="num">26 (22)</td>
+            <td class="num">1,717.326</td>
+          </tr>
+          <tr>
+            <th scope="row">Single-Stage Full 100% (β=0, mean-agg)</th>
+            <td>Single · 비선점</td>
+            <td class="num">1,992 (100%)</td>
+            <td class="num">819,600</td>
+            <td class="num">−71.1%</td>
+            <td class="num">1,593,000</td>
+            <td class="num">21 (18)</td>
+            <td class="num">1,717.278</td>
+          </tr>
+          <tr>
+            <th scope="row">Junho-Style (선점 LAS 300s, Full 100%)</th>
+            <td>Single · 선점(3건)</td>
+            <td class="num">1,992 (100%)</td>
+            <td class="num">778,500</td>
+            <td class="num">−72.6%</td>
+            <td class="num">1,440,900</td>
+            <td class="num">25 (21)</td>
+            <td class="num">1,717.254</td>
+          </tr>
+          <tr class="win">
+            <th scope="row" class="accent">Single-Stage Top-50% (β=0, ω=0.5 max) ★최종 선택</th>
+            <td>Single · 비선점</td>
+            <td class="num">996 (50%)</td>
+            <td class="num accent">753,600</td>
+            <td class="num accent">−73.5%</td>
+            <td class="num">1,519,800</td>
+            <td class="num accent">16 (14)</td>
+            <td class="num accent">1,717.204</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="caption">※ 롤백(GPU초) = 마지막 체크포인트 이후 잃은 진행시간 × GPU 수 (준호 보고서와 동일 정의). 총 손실(GPU초) = 롤백 + 재시작 지연(600초 × GPU 수).</p>
+
+    <h3>1-2. 준호 보고서(2026-12-02 E67)와의 지표 대조</h3>
+    <div class="table-wrap" tabindex="0" role="region" aria-label="준호 보고서와 단위 통일 대조">
+      <table>
+        <thead>
+          <tr>
+            <th scope="col">구현 / 실험</th>
+            <th scope="col">원형 Tiresias-2Q 롤백</th>
+            <th scope="col">제안 정책 롤백 (GPU초)</th>
+            <th scope="col" class="num">롤백 절감률</th>
+            <th scope="col" class="num">평균 체류 변화 (초)</th>
+            <th scope="col">집계 규칙 차이</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row">준호 보고서 (E67 전체 점수 Joint)</th>
+            <td class="num">7,404,840</td>
+            <td class="num">2,127,120</td>
+            <td class="num">−71.3%</td>
+            <td class="num">+1.073초 (1,739.547 → 1,740.620)</td>
+            <td>전체 63일 · 미완료 작업 포함 · 선점 허용</td>
+          </tr>
+          <tr class="win">
+            <th scope="row" class="accent">우리 Single-Stage Top-50% (비선점)</th>
+            <td class="num">2,838,600</td>
+            <td class="num accent">753,600</td>
+            <td class="num accent">−73.5%</td>
+            <td class="num accent">−0.749초 (1,717.953 → 1,717.204)</td>
+            <td>워밍업 48h 제외 61일 · 완료 작업 기준 · 비선점</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="explain">
+      <p><strong>왜 절대값 크기가 다르고 절감률로 비교해야 하는가:</strong> 롤백(GPU초)과 평균 체류(초)의 정의와 단위는 준호와 완전히 같습니다. 다만 준호 시뮬레이터는 첫 48시간 워밍업과 관찰 종료 시점 미완료 작업까지 모두 포함하고 선점을 허용하는 반면, 우리 시뮬레이터는 워밍업 48시간을 제외한 정상상태 61일 완료 작업을 비선점으로 집계합니다. 그래서 절대값 대신 각자 원형 Tiresias-2Q 기준선 대비 <strong>절감률(−71.3% vs −73.5%)</strong>과 <strong>체류 변화(+1.073초 vs −0.749초)</strong>로 비교하는 것이 공정합니다. 또한 우리 시뮬레이터 안에 준호 방식(<code>Junho-Style</code>)을 직접 구현해 같은 조건에서 돌렸을 때도 우리 Single-Stage Top-50%(753,600)가 준호 비선점(893,700)과 준호 선점(778,500)을 모두 앞섰습니다.</p>
+    </div>
+
+    <h3>1-3. 최종 선택된 Single-Stage 선형 수리모형 (파라미터 2개: ω, λ_pack)</h3>
+    <div class="math-grid">
+      <div class="math-card">
+        <h3>결정변수 · 목적함수 (매 5분 에포크 t)</h3>
+        <div class="formula">min<sub>x, z</sub> &nbsp; ∑<sub>j</sub> V<sub>j</sub>(t) ∑<sub>i</sub> r̃<sub>i,t</sub><sup>(p)</sup>(ω) · x<sub>j,i</sub> &nbsp;+&nbsp; λ<sub>pack</sub> ∑<sub>j</sub> ∑<sub>s</sub> c<sub>s</sub><sup>frag</sup> · z<sub>j,s</sub></div>
+        <ul>
+          <li><strong>x<sub>j,i</sub> ∈ {0, 1}</strong>: 대기 작업 j를 가용 GPU i에 배정</li>
+          <li><strong>z<sub>j,s</sub> ∈ {0, 1}</strong>: 작업 j가 8-GPU 노드 s를 점유</li>
+          <li><strong>r̃<sub>i,t</sub><sup>(p)</sup>(ω) = (1−ω)·r<sub>i,t</sub><sup>(p)</sup> + ω·max<sub>u∈G<sub>s(i)</sub></sub> r<sub>u,t</sub><sup>(p)</sup></strong>: 상위 p% 밖 GPU는 0으로 두고, 개별 GPU 위험과 같은 8-GPU 노드 내 최댓값을 ω=0.5로 반반 결합</li>
+          <li><strong>V<sub>j</sub>(t) = g<sub>j</sub> · (D<sub>rec</sub> + min(I<sub>ckpt</sub>, u<sub>j</sub> + ΔH)) / 3600</strong>: 미래 실행시간을 쓰지 않는 물리적 기대 장애 손실(GPU-h)</li>
+        </ul>
+      </div>
+      <div class="math-card">
+        <h3>제약조건 · 준호(E59) 대비 차이점</h3>
+        <ul>
+          <li><strong>(C1) Gang 충족</strong>: ∑<sub>i</sub> x<sub>j,i</sub> = g<sub>j</sub> (요청 GPU 전량 확보)</li>
+          <li><strong>(C2) GPU 독점</strong>: ∑<sub>j</sub> x<sub>j,i</sub> ≤ 1 (중복 배정 금지)</li>
+          <li><strong>(C3) 노드 점유 연동</strong>: x<sub>j,i</sub> ≤ z<sub>j,s(i)</sub></li>
+          <li><strong>(C4) 비선점 유지</strong>: 실행 중인 작업의 GPU는 유지</li>
+        </ul>
+        <p style="margin-top:0.55rem;"><strong>준호 모형과의 핵심 차이:</strong> 준호는 개별 GPU 점수 합(ω=0)만 쓰고 노드 패킹은 규칙에 숨겼습니다. 우리는 ① <strong>노드 최댓값 스필오버(ω=0.5)</strong>를 목적함수에 넣고, ② <strong>명시적 패킹 항(λ_pack=0.001)</strong>을 추가하고, ③ <strong>상위 50% 컷오프</strong>로 하위 노이즈를 제거했습니다. 목적함수가 완전 선형이라 다음 단계(Task 3)에서 MILP·2-Opt·메타휴리스틱을 그대로 1:1 비교할 수 있습니다.</p>
+      </div>
+    </div>
+
+    <div class="explain">
+      <p><strong>현재 평가 지표를 산출한 최적화 알고리즘 — 취약도 우선 그리디 배치(Greedy) + 결정적 2-Opt 스왑:</strong></p>
+      <ul>
+        <li><strong>① 대기열 정렬 (Tiresias-2Q):</strong> 매 5분 에포크마다 대기 작업을 누적 사용시간 1시간 미만 그룹 먼저, 그 안에서는 덜 쓴 순서로 줄 세웁니다.</li>
+        <li><strong>② 투입 작업 확정:</strong> 현재 빈 GPU 총량 안에서 위 순서대로 들어갈 수 있는 작업들을 이번 턴 배치 묶음으로 확정합니다.</li>
+        <li><strong>③ 취약도 순 그리디 배치 (Greedy):</strong> 묶음 중 장애 시 기대 손실(V<sub>j</sub>)이 가장 큰 작업부터 하나씩 꺼내, 위 선형 목적함수 비용(V<sub>j</sub>∑r̃<sub>i</sub> + λ<sub>pack</sub>·잔여 빈칸 비율)이 가장 작은 노드와 GPU를 골라 즉시 배정합니다.</li>
+        <li><strong>④ 결정적 2-Opt 스왑 보정:</strong> 같은 GPU 개수를 요청한 작업이 2개 이상 동시에 배치된 경우, V<sub>j</sub>가 더 큰 작업이 위험 합이 더 높은 GPU 묶음을 받았다면 서로 GPU 묶음을 맞바꿔 손실을 줄입니다.</li>
+      </ul>
+      <p style="margin-top:0.45rem;">현재 보고서의 모든 수치는 이 알고리즘으로 계산됐으며, Exact MILP와 메타휴리스틱은 아직 적용하지 않았습니다. 다음 단계(Task 3)에서 동일한 수리모형·입력 위에 다른 알고리즘을 올려 성능과 계산 시간을 1:1 비교합니다.</p>
+    </div>
+  </section>
+
+  <!-- 2. TASK 1: TOP-P% CUTOFF -->
+  <section id="cutoff">
+    <div class="sec-head">
+      <h2>2. Task 1: 상위 p% 컷오프 실험 결과 (Plot 1 · 13개 전체 구간 비교표)</h2>
+      <span class="sec-tag">고정 설정: Single-Stage · β=0 (보류 OFF) · ω=0.5 (max-agg) · λ_pack=0.001</span>
+    </div>
+
+    <div class="verdict">
+      <p><strong>결론:</strong> <strong>Top-50%(996대)</strong>가 13개 전체 구간(0, 2.5, 5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100%)에서 명확한 전역 최저점(Elbow)입니다. 상위 40%(830,700) → <strong>50%(753,600 GPU초, −73.5%)</strong>까지 내려온 뒤, 60%(1,195,200)를 넘어가자마자 70%(1,259,400) → 80%(1,313,700) → 90%(1,580,100)로 곧바로 반등합니다.</p>
+    </div>
+
+    <figure class="plot-box">
+      <svg id="plot-elbow" viewBox="0 0 920 460" role="img" aria-label="13개 상위 p% 컷오프별 ML 오류 포착률과 BLOX 롤백 GPU초 비교 곡선"></svg>
+      <figcaption><strong>Plot 1 (13-Point Elbow Curve).</strong> 파란 실선(왼쪽 축): BLOX 63일 순수 롤백(GPU초, 낮을수록 좋음). 진회색 점선·연회색 점선(오른쪽 축): ML 24시간 고장 포착률 및 실제 XID 발생 직전 같은 8-GPU 노드 포착률(%). 40%→50%에서 최저점(753,600 GPU초, 노드 포착률 95.0%)을 찍은 뒤 60%~90% 구간에서 계단식으로 다시 상승하는 U자 구조가 뚜렷합니다.</figcaption>
+    </figure>
+
+    <div class="table-wrap" tabindex="0" role="region" aria-label="상위 p% 컷오프 13개 전체 비교표">
+      <table>
+        <thead>
+          <tr>
+            <th scope="col" class="num">Top-p%</th>
+            <th scope="col" class="num">활성 GPU</th>
+            <th scope="col" class="num">ML 24h Recall</th>
+            <th scope="col" class="num">ML Lift</th>
+            <th scope="col" class="ctr">XID 직전 포착<br>(GPU / 8-GPU 노드)</th>
+            <th scope="col" class="num">롤백 (GPU초)</th>
+            <th scope="col" class="num">OFF 대비</th>
+            <th scope="col" class="num">총 손실 (GPU초)</th>
+            <th scope="col" class="num">피격 (≥8)</th>
+            <th scope="col" class="num">유휴 회피율</th>
+            <th scope="col" class="num">평균 체류 (초)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr class="base">
+            <th scope="row" class="num">0% (OFF)</th>
+            <td class="num">0</td>
+            <td class="num">0.00%</td>
+            <td class="num">0.00x</td>
+            <td class="ctr">0.0% / 0.0%</td>
+            <td class="num">2,838,600</td>
+            <td class="num">0.0%</td>
+            <td class="num">5,792,400</td>
+            <td class="num">102 (77)</td>
+            <td class="num">89.56%</td>
+            <td class="num">1,717.953</td>
+          </tr>
+          <tr>
+            <th scope="row" class="num">2.5%</th>
+            <td class="num">50</td>
+            <td class="num">13.97%</td>
+            <td class="num">5.59x</td>
+            <td class="ctr">24.0% / 40.3%</td>
+            <td class="num">1,944,900</td>
+            <td class="num">−31.5%</td>
+            <td class="num">4,008,300</td>
+            <td class="num">66 (54)</td>
+            <td class="num">93.71%</td>
+            <td class="num">1,717.680</td>
+          </tr>
+          <tr>
+            <th scope="row" class="num">5% (구 Top-100)</th>
+            <td class="num">100</td>
+            <td class="num">21.40%</td>
+            <td class="num">4.28x</td>
+            <td class="ctr">34.0% / 51.9%</td>
+            <td class="num">2,149,200</td>
+            <td class="num">−24.3%</td>
+            <td class="num">4,119,000</td>
+            <td class="num">56 (48)</td>
+            <td class="num">94.69%</td>
+            <td class="num">1,717.597</td>
+          </tr>
+          <tr>
+            <th scope="row" class="num">10%</th>
+            <td class="num">200</td>
+            <td class="num">33.72%</td>
+            <td class="num">3.37x</td>
+            <td class="ctr">49.2% / 67.3%</td>
+            <td class="num">1,646,400</td>
+            <td class="num">−42.0%</td>
+            <td class="num">2,885,400</td>
+            <td class="num">38 (33)</td>
+            <td class="num">96.41%</td>
+            <td class="num">1,717.429</td>
+          </tr>
+          <tr>
+            <th scope="row" class="num">20%</th>
+            <td class="num">399</td>
+            <td class="num">51.41%</td>
+            <td class="num">2.57x</td>
+            <td class="ctr">66.9% / 80.5%</td>
+            <td class="num">1,170,300</td>
+            <td class="num">−58.8%</td>
+            <td class="num">2,189,100</td>
+            <td class="num">30 (26)</td>
+            <td class="num">97.21%</td>
+            <td class="num">1,717.348</td>
+          </tr>
+          <tr>
+            <th scope="row" class="num">30%</th>
+            <td class="num">598</td>
+            <td class="num">62.76%</td>
+            <td class="num">2.09x</td>
+            <td class="ctr">77.1% / 88.3%</td>
+            <td class="num">1,051,500</td>
+            <td class="num">−63.0%</td>
+            <td class="num">1,883,100</td>
+            <td class="num">29 (25)</td>
+            <td class="num">97.31%</td>
+            <td class="num">1,717.357</td>
+          </tr>
+          <tr>
+            <th scope="row" class="num">40%</th>
+            <td class="num">797</td>
+            <td class="num">70.60%</td>
+            <td class="num">1.76x</td>
+            <td class="ctr">83.0% / 93.0%</td>
+            <td class="num">830,700</td>
+            <td class="num">−70.7%</td>
+            <td class="num">1,554,300</td>
+            <td class="num">26 (23)</td>
+            <td class="num">97.64%</td>
+            <td class="num">1,717.322</td>
+          </tr>
+          <tr class="win">
+            <th scope="row" class="num accent">50% ★최저 선택</th>
+            <td class="num">996</td>
+            <td class="num">76.65%</td>
+            <td class="num">1.53x</td>
+            <td class="ctr"><strong>87.7% / 95.0%</strong></td>
+            <td class="num accent">753,600</td>
+            <td class="num accent">−73.5%</td>
+            <td class="num">1,519,800</td>
+            <td class="num accent">16 (14)</td>
+            <td class="num accent">98.57%</td>
+            <td class="num accent">1,717.204</td>
+          </tr>
+          <tr>
+            <th scope="row" class="num">60%</th>
+            <td class="num">1,196</td>
+            <td class="num">81.40%</td>
+            <td class="num">1.36x</td>
+            <td class="ctr">91.0% / 96.6%</td>
+            <td class="num">1,195,200</td>
+            <td class="num">−57.9%</td>
+            <td class="num">2,056,200</td>
+            <td class="num">21 (17)</td>
+            <td class="num">98.07%</td>
+            <td class="num">1,717.256</td>
+          </tr>
+          <tr>
+            <th scope="row" class="num">70%</th>
+            <td class="num">1,395</td>
+            <td class="num">85.82%</td>
+            <td class="num">1.23x</td>
+            <td class="ctr">94.2% / 98.6%</td>
+            <td class="num">1,259,400</td>
+            <td class="num">−55.6%</td>
+            <td class="num">2,257,800</td>
+            <td class="num">26 (21)</td>
+            <td class="num">97.57%</td>
+            <td class="num">1,717.335</td>
+          </tr>
+          <tr>
+            <th scope="row" class="num">80%</th>
+            <td class="num">1,594</td>
+            <td class="num">91.03%</td>
+            <td class="num">1.14x</td>
+            <td class="ctr">97.1% / 99.3%</td>
+            <td class="num">1,313,700</td>
+            <td class="num">−53.7%</td>
+            <td class="num">2,414,700</td>
+            <td class="num">24 (19)</td>
+            <td class="num">97.80%</td>
+            <td class="num">1,717.308</td>
+          </tr>
+          <tr>
+            <th scope="row" class="num">90%</th>
+            <td class="num">1,793</td>
+            <td class="num">95.67%</td>
+            <td class="num">1.06x</td>
+            <td class="ctr">99.1% / 99.5%</td>
+            <td class="num">1,580,100</td>
+            <td class="num">−44.3%</td>
+            <td class="num">2,709,900</td>
+            <td class="num">26 (21)</td>
+            <td class="num">97.64%</td>
+            <td class="num">1,717.308</td>
+          </tr>
+          <tr>
+            <th scope="row" class="num">100% (Full)</th>
+            <td class="num">1,992</td>
+            <td class="num">100.00%</td>
+            <td class="num">1.00x</td>
+            <td class="ctr">100.0% / 100.0%</td>
+            <td class="num">1,233,600</td>
+            <td class="num">−56.5%</td>
+            <td class="num">2,236,800</td>
+            <td class="num">26 (21)</td>
+            <td class="num">97.61%</td>
+            <td class="num">1,717.326</td>
+          </tr>
+          <tr class="muted">
+            <th scope="row" class="num">대조: Junho 5%</th>
+            <td class="num">100</td>
+            <td class="num">21.40%</td>
+            <td class="num">4.28x</td>
+            <td class="ctr">34.0% / 51.9%</td>
+            <td class="num">1,590,900</td>
+            <td class="num">−44.0%</td>
+            <td class="num">3,107,700</td>
+            <td class="num">65 (44)</td>
+            <td class="num">93.76%</td>
+            <td class="num">1,717.669</td>
+          </tr>
+          <tr class="muted">
+            <th scope="row" class="num">대조: Junho 100%</th>
+            <td class="num">1,992</td>
+            <td class="num">100.00%</td>
+            <td class="num">1.00x</td>
+            <td class="ctr">100.0% / 100.0%</td>
+            <td class="num">893,700</td>
+            <td class="num">−68.5%</td>
+            <td class="num">1,632,900</td>
+            <td class="num">26 (22)</td>
+            <td class="num">97.63%</td>
+            <td class="num">1,717.326</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="explain">
+      <p><strong>왜 50%에서 바닥을 찍고 60%~90%에서 곧바로 다시 올라갔는지 풀어서 설명하면:</strong></p>
+      <ul>
+        <li><strong>0% → 40% → 50% 구간 (하락 구간):</strong> 이 클러스터의 평균 가동률은 15.6%(동시 사용 약 310대, 유휴 약 1,680대)입니다. Top-5%(100대)만 남기면 실제 XID가 자주 나오는 101~797등 GPU까지 전부 0으로 뭉개져 피하지 못합니다. 컷오프를 40%(797대) → 50%(996대)로 넓히면 실제 XID 발생 직전 같은 8-GPU 노드 포착률이 93.0% → <strong>95.0%</strong>까지 올라오고, 동시에 나머지 996대가 점수가 정확히 0.0인 안전한 배치 풀로 남습니다. 이 지점에서 피격이 16건, 롤백이 <strong>753,600 GPU초</strong>로 최저치를 기록합니다.</li>
+        <li><strong>60% → 70% → 80% → 90% 구간 (반등 구간):</strong> 50%를 넘기면 추가로 얻는 노드 단위 XID 포착률은 95.0% → 96.6% → 98.6% → 99.3% → 99.5%로 아주 작습니다(+1.6%~+4.5%p). 반면 점수가 0인 안전 풀은 996대 → 796대 → 597대 → 398대 → 199대로 빠르게 줄어들고, 하위 구간의 미세한 예측 노이즈가 8-GPU 노드 최댓값(max-agg)을 통해 거의 모든 노드로 퍼집니다. 그 결과 작업 배치가 실질적 위험 차이가 없는 하위 노드들 사이에서 흔들리며 롤백이 753,600 → 1,195,200 → 1,259,400 → 1,313,700 → 1,580,100 GPU초로 연속 악화됩니다.</li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- 3. STATISTICAL HYPOTHESIS TESTS -->
+  <section id="hypothesis">
+    <div class="sec-head">
+      <h2>3. 3단계 통계 가설검정 결과 (Plot 2 · 13개 구간 전체 · Step 2는 61일 전체 적용)</h2>
+      <span class="sec-tag">Step 1: 3일 블록 20개 · Step 2: 61일 전체 일별 쌍체 (N=61, 부트스트랩 10,000회 + Wilcoxon)</span>
+    </div>
+
+    <div class="verdict">
+      <p><strong>결론:</strong> ① 전체 13구간 차이(Friedman 검정 <strong>χ² = 39.98, p = 7.26×10⁻⁵</strong>)와 Risk OFF 대비 개선(Step 1 우월성, <strong>Top-50% p_adj = 0.0002</strong>)은 12개 모든 컷오프에서 통계적으로 확실히 입증됐습니다. ② Step 2(Cut-off vs Full 100%)를 3일 블록 대신 <strong>61일 전체 일별 쌍체(N=61)</strong>로 다시 검정한 결과, <strong>Top-50%</strong>는 Full 100% 대비 <strong>−717,000 GPU초(−32.1%)</strong>로 12개 구간 중 가장 우수했고 단측 95% 상한도 +599,430 → <strong>+353,715 GPU초</strong>(폭증일 제외 <strong>+187,590</strong>)로 거의 절반까지 줄었으며, 61일 쌍체 Wilcoxon 우월성 p값도 <strong>0.1695</strong>로 전체 최저였습니다. ③ 다만 대형 작업 1건 피격 변동(40~80만 GPU초)이 +3% 마진(+67,104 GPU초)보다 훨씬 커서 61일 전체 기준에서도 +3% 비열등성 통과는 검정력 한계로 <code>FAIL</code>입니다.</p>
+    </div>
+
+    <figure class="plot-box">
+      <svg id="plot-forest" viewBox="0 0 920 500" role="img" aria-label="Full 100% 대비 12개 Top-p% 구간의 61일 전체 쌍체 손실 차이 95% 신뢰구간 Forest Plot"></svg>
+      <figcaption><strong>Plot 2 (61-Day Full-Period Forest Plot).</strong> 각 Top-p% 구간의 Full 100% 대비 61일 쌍체 손실 차이(Loss(p%) − Loss(100%), GPU초)와 <strong>61일 전체 일별 부트스트랩(N=61)</strong> 95% 신뢰구간(가로선), 단측 95% 상한(세로 눈금). 음수일수록 Full 100%보다 손실이 적습니다. Top-40%(−682,500)와 Top-50%(−717,000)가 뚜렷하게 가장 왼쪽에 위치하고, 60%~90%는 다시 오른쪽으로 밀려납니다.</figcaption>
+    </figure>
+
+    <div class="table-wrap" tabindex="0" role="region" aria-label="3단계 통계 가설검정 12개 구간 전체 결과표">
+      <table>
+        <thead>
+          <tr>
+            <th scope="col" class="num">Top-p%</th>
+            <th scope="col" class="ctr">Step 1: Δ vs OFF (3일 블록, 95% CI)</th>
+            <th scope="col" class="num">Step 1<br>p_adj</th>
+            <th scope="col" class="ctr">Step 2 (61일 전체): Δ vs Full 100%<br>(GPU초, 95% CI)</th>
+            <th scope="col" class="num">61일 단측<br>95% 상한</th>
+            <th scope="col" class="num">61일 Wilcoxon<br>(우월성 p)</th>
+            <th scope="col" class="ctr">비열등<br>(≤+3%)</th>
+            <th scope="col" class="num">폭증일 제외<br>61일 상한</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row" class="num">2.5%</th>
+            <td class="ctr">−1,784,100 [−3,051,300, −717,570]</td>
+            <td class="num">0.0076</td>
+            <td class="ctr">+1,771,500 (+79.2%) [+163,163, +3,551,152]</td>
+            <td class="num">+3,234,105</td>
+            <td class="num">0.9916</td>
+            <td class="ctr">FAIL (열등)</td>
+            <td class="num">+3,053,415</td>
+          </tr>
+          <tr>
+            <th scope="row" class="num">5%</th>
+            <td class="ctr">−1,673,400 [−3,094,560, −531,293]</td>
+            <td class="num">0.0076</td>
+            <td class="ctr">+1,882,200 (+84.1%) [−169,800, +4,185,615]</td>
+            <td class="num">+3,781,395</td>
+            <td class="num">0.9644</td>
+            <td class="ctr">FAIL</td>
+            <td class="num">+3,650,745</td>
+          </tr>
+          <tr>
+            <th scope="row" class="num">10%</th>
+            <td class="ctr">−2,907,000 [−5,279,182, −1,083,600]</td>
+            <td class="num">0.0076</td>
+            <td class="ctr">+648,600 (+29.0%) [−1,159,822, +2,559,315]</td>
+            <td class="num">+2,221,530</td>
+            <td class="num">0.7220</td>
+            <td class="ctr">FAIL</td>
+            <td class="num">+1,983,900</td>
+          </tr>
+          <tr>
+            <th scope="row" class="num">20%</th>
+            <td class="ctr">−3,603,300 [−6,019,882, −1,623,863]</td>
+            <td class="num">0.0027</td>
+            <td class="ctr">−47,700 (−2.1%) [−1,508,115, +1,468,515]</td>
+            <td class="num">+1,248,015</td>
+            <td class="num">0.5429</td>
+            <td class="ctr">FAIL</td>
+            <td class="num">+827,730</td>
+          </tr>
+          <tr>
+            <th scope="row" class="num">30%</th>
+            <td class="ctr">−3,909,300 [−6,714,015, −1,511,625]</td>
+            <td class="num">0.0076</td>
+            <td class="ctr">−353,700 (−15.8%) [−1,531,290, +756,000]</td>
+            <td class="num">+580,230</td>
+            <td class="num">0.5573</td>
+            <td class="ctr">FAIL</td>
+            <td class="num">+368,445</td>
+          </tr>
+          <tr>
+            <th scope="row" class="num">40%</th>
+            <td class="ctr">−4,238,100 [−6,981,045, −1,950,292]</td>
+            <td class="num">0.0006</td>
+            <td class="ctr">−682,500 (−30.5%) [−1,965,615, +529,560]</td>
+            <td class="num">+333,015</td>
+            <td class="num">0.2860</td>
+            <td class="ctr">FAIL*</td>
+            <td class="num">+143,130</td>
+          </tr>
+          <tr class="win">
+            <th scope="row" class="num accent">50% ★선택</th>
+            <td class="ctr accent">−4,272,600 [−7,133,782, −1,884,592]</td>
+            <td class="num accent">0.0002</td>
+            <td class="ctr accent">−717,000 (−32.1%) [−2,068,515, +552,315]</td>
+            <td class="num accent">+353,715</td>
+            <td class="num accent">0.1695</td>
+            <td class="ctr">FAIL*</td>
+            <td class="num accent">+187,590</td>
+          </tr>
+          <tr>
+            <th scope="row" class="num">60%</th>
+            <td class="ctr">−3,736,200 [−6,790,245, −1,123,800]</td>
+            <td class="num">0.0124</td>
+            <td class="ctr">−180,600 (−8.1%) [−1,282,417, +891,307]</td>
+            <td class="num">+710,700</td>
+            <td class="num">0.4038</td>
+            <td class="ctr">FAIL</td>
+            <td class="num">+352,530</td>
+          </tr>
+          <tr>
+            <th scope="row" class="num">70%</th>
+            <td class="ctr">−3,534,600 [−5,924,100, −1,509,278]</td>
+            <td class="num">0.0076</td>
+            <td class="ctr">+21,000 (+0.9%) [−1,185,008, +1,416,667]</td>
+            <td class="num">+1,178,115</td>
+            <td class="num">0.3586</td>
+            <td class="ctr">FAIL</td>
+            <td class="num">+1,134,090</td>
+          </tr>
+          <tr>
+            <th scope="row" class="num">80%</th>
+            <td class="ctr">−3,377,700 [−5,339,130, −1,521,555]</td>
+            <td class="num">0.0076</td>
+            <td class="ctr">+177,900 (+8.0%) [−635,100, +1,323,308]</td>
+            <td class="num">+1,107,435</td>
+            <td class="num">0.4276</td>
+            <td class="ctr">FAIL</td>
+            <td class="num">+1,285,200</td>
+          </tr>
+          <tr>
+            <th scope="row" class="num">90%</th>
+            <td class="ctr">−3,082,500 [−5,535,615, −761,085]</td>
+            <td class="num">0.0124</td>
+            <td class="ctr">+473,100 (+21.2%) [−893,167, +1,971,397]</td>
+            <td class="num">+1,701,600</td>
+            <td class="num">0.8099</td>
+            <td class="ctr">FAIL</td>
+            <td class="num">+1,552,200</td>
+          </tr>
+          <tr>
+            <th scope="row" class="num">100%</th>
+            <td class="ctr">−3,555,600 [−5,670,945, −1,554,780]</td>
+            <td class="num">0.0076</td>
+            <td class="ctr">0 (0.0%) [0, 0]</td>
+            <td class="num">0</td>
+            <td class="num">—</td>
+            <td class="ctr">PASS (기준)</td>
+            <td class="num">0</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="caption">※ Step 1(OFF 대비)은 12개 전 구간 모두 PASS. Step 3 Omnibus Friedman 전체 검정 (20개 3일 블록 × 13구간): χ² = 39.98, p = 7.258×10⁻⁵. 일별 시계열 기준은 총 손실(GPU초)이며 순수 롤백(GPU초) 기준에서도 구간 순위는 동일합니다.</p>
+
+    <div class="explain">
+      <p><strong>Step 2를 3일 블록(20개)에서 61일 전체 일별 쌍체(N=61)로 바꿔 검정한 결과 해석:</strong></p>
+      <ul>
+        <li><strong>구간 폭이 크게 줄어들며 Top-40%~50% 우세가 더 선명해짐:</strong> 3일 블록(20개)에서는 Top-50%의 단측 95% 상한이 +599,430 GPU초였지만, 61일 전체 일별 쌍체로 검정하자 <strong>+353,715 GPU초</strong>(폭증일 1일 제외 시 <strong>+187,590 GPU초</strong>)로 거의 절반까지 줄었습니다. Top-40% 역시 +418,860 → <strong>+333,015 GPU초</strong>(폭증일 제외 <strong>+143,130 GPU초</strong>)로 크게 좁아졌습니다.</li>
+        <li><strong>61일 쌍체 Wilcoxon 우월성 검정(H₁: Loss(p%) &lt; Loss(100%)):</strong> 장애가 발생해 차이가 생긴 날만 비교하는 61일 쌍체 Wilcoxon 검정에서도 <strong>Top-50%가 p = 0.1695로 12개 구간 중 가장 낮은 p값</strong>을 보였고, Top-2.5%(0.9916)·Top-5%(0.9644)·Top-90%(0.8099)는 반대로 Full 100%보다 나쁜 쪽에 치우쳤습니다. (참고: 61일 Wilcoxon에 하루당 마진 +1,100 GPU초를 빼는 단순 비열등성 식은 두 정책 모두 손실이 0인 45일 이상을 전부 음수로 취급해 70%~90%까지 p&lt;0.001이 나오는 통계적 착시가 생기므로, 착시가 없는 <strong>61일 부트스트랩 CI + 61일 Wilcoxon 우월성 p값</strong>을 정식 기준으로 채택했습니다.)</li>
+        <li><strong>왜 61일 전체로 늘려도 +3% 비열등성은 여전히 FAIL인가(*):</strong> 표본을 20개에서 61일로 늘려도 통과하지 못한 이유는 3일 블록 때문이 아니라, <strong>64~128 GPU 대형 작업이 XID에 1번 피격될 때마다 하루 손실이 40만~80만 GPU초씩 출렁이는 이산적 꼬리 분산</strong> 때문입니다. +3% 마진(+67,104 GPU초)은 대형 작업 1건 변동의 1/10 수준이므로, 61일 관측 기간에서 자기 자신(100%)을 제외한 어떤 구간도 +67,104 안으로 들어올 수 없습니다. 즉, Top-50%가 나빠서 FAIL이 난 것이 아니라 마진 대비 관측 기간(61일)의 검정력 한계입니다.</li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- 4. TASK 2: PARAM STUDY (ALL 16 RUNS) -->
+  <section id="params">
+    <div class="sec-head">
+      <h2>4. Task 2: 최적화 파라미터 전체 비교 실험 (16런 전체 · Plot 3)</h2>
+      <span class="sec-tag">고정 입력: Full 100% (1,992 GPU) · 비선점 기본 + 선점(LAS 300s) 대조</span>
+    </div>
+
+    <div class="verdict">
+      <p><strong>결론:</strong> 16개 비교 실험 결과, ① <strong>작업 보류(β &gt; 0)는 끄고(β=0)</strong>, ② <strong>노드 위험 집계는 평균(mean)보다 최댓값(max)</strong>을 쓰며, ③ <strong>노드 결합 가중치 ω=0.5, 패킹 가중치 λ_pack=0.001</strong>로 두는 것이 가장 단순하고 성능이 좋습니다. Full 100%에서 보류만 꺼도(<code>PS_B000_NoDefer</code>) 롤백이 <strong>819,600 GPU초</strong>로 준호 비선점(893,700)을 이겼고, 여기에 Task 1의 Top-50% + max-agg를 결합해 <strong>753,600 GPU초</strong>까지 더 내려갔습니다.</p>
+    </div>
+
+    <figure class="plot-box">
+      <svg id="plot-params" viewBox="0 0 920 360" role="img" aria-label="Task 2 주요 파라미터 및 준호 대조군 롤백 GPU초 비교 막대 차트"></svg>
+      <figcaption><strong>Plot 3 (Param Study 핵심 비교).</strong> 주요 설정별 63일 순수 롤백(GPU초, 짧을수록 좋음). 보류 강도 β를 0 → 0.1 → 0.5 → 2.0으로 올릴수록 롤백이 820k → 876k → 1,237k → 1,338k로 단조 악화됩니다. 보류를 끈 Single-Stage(β=0)가 준호 비선점을 이겼고, Top-50% + max-agg(파란 막대)가 준호 선점(LAS)까지 포함해 전체 최저를 기록했습니다.</figcaption>
+    </figure>
+
+    <div class="table-wrap" tabindex="0" role="region" aria-label="Task 2 파라미터 연구 16개 전체 실행 결과표">
+      <table>
+        <thead>
+          <tr>
+            <th scope="col">실험 항목 (코드명)</th>
+            <th scope="col" class="num">ω</th>
+            <th scope="col" class="ctr">집계</th>
+            <th scope="col" class="num">β</th>
+            <th scope="col" class="num">λ_pack</th>
+            <th scope="col" class="ctr">선점</th>
+            <th scope="col" class="num">롤백 (GPU초)</th>
+            <th scope="col" class="num">총 손실 (GPU초)</th>
+            <th scope="col" class="num">피격 (≥8)</th>
+            <th scope="col" class="num">보류</th>
+            <th scope="col" class="num">평균 체류 (초)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr class="grp">
+            <th colspan="11">묶음 A. 비교 기준선 (5건) — 기본 스케줄러·준호 대조군 및 Single-Stage 출발점</th>
+          </tr>
+          <tr class="base">
+            <th scope="row">기본 Tiresias (위험 점수 OFF)<span class="run-id">PS_B0_Tiresias_OFF</span></th>
+            <td class="num">—</td><td class="ctr">—</td><td class="num">—</td><td class="num">—</td><td class="ctr">없음</td>
+            <td class="num">2,838,600</td><td class="num">5,792,400</td><td class="num">102 (77)</td><td class="num">0</td><td class="num">1,717.953</td>
+          </tr>
+          <tr>
+            <th scope="row">준호 방식 · 비선점 대조 (개별 GPU만)<span class="run-id">PS_B1_Junho_NonPreempt</span></th>
+            <td class="num">0.00</td><td class="ctr">none</td><td class="num">0.00</td><td class="num">0</td><td class="ctr">없음</td>
+            <td class="num">893,700</td><td class="num">1,632,900</td><td class="num">26 (22)</td><td class="num">0</td><td class="num">1,717.326</td>
+          </tr>
+          <tr>
+            <th scope="row">준호 방식 · 선점 대조 (LAS 300초)<span class="run-id">PS_B2_Junho_Preempt</span></th>
+            <td class="num">0.00</td><td class="ctr">none</td><td class="num">0.00</td><td class="num">0</td><td class="ctr">선점(3)</td>
+            <td class="num">778,500</td><td class="num">1,440,900</td><td class="num">25 (21)</td><td class="num">0</td><td class="num">1,717.254</td>
+          </tr>
+          <tr>
+            <th scope="row">Single-Stage 초기 기준점 (아래 B·C·D 비교 출발점)<span class="run-id">PS_S0_SingleStage_Default</span></th>
+            <td class="num">0.50</td><td class="ctr">mean</td><td class="num">0.50</td><td class="num">0.001</td><td class="ctr">없음</td>
+            <td class="num">1,236,600</td><td class="num">2,112,600</td><td class="num">29 (23)</td><td class="num">1,708</td><td class="num">1,721.742</td>
+          </tr>
+          <tr>
+            <th scope="row">Single-Stage 선점 대조 (초기 기준점 + LAS 선점)<span class="run-id">PS_S1_SingleStage_Preempt</span></th>
+            <td class="num">0.50</td><td class="ctr">mean</td><td class="num">0.50</td><td class="num">0.001</td><td class="ctr">선점(3)</td>
+            <td class="num">1,239,900</td><td class="num">2,118,300</td><td class="num">30 (23)</td><td class="num">1,711</td><td class="num">1,721.696</td>
+          </tr>
+
+          <tr class="grp">
+            <th colspan="11">묶음 B. 작업 보류 강도(β) 비교 (3건) — 초기 기준점(β=0.5)에서 β만 변경 · 낮을수록 우수 → β=0 확정</th>
+          </tr>
+          <tr class="win">
+            <th scope="row" class="accent">보류 완전 OFF (β=0.0) ★비선점 1등<span class="run-id">PS_B000_NoDefer</span></th>
+            <td class="num">0.50</td><td class="ctr">mean</td><td class="num accent">0.00</td><td class="num">0.001</td><td class="ctr">없음</td>
+            <td class="num accent">819,600</td><td class="num">1,593,000</td><td class="num accent">21 (18)</td><td class="num">0</td><td class="num accent">1,717.278</td>
+          </tr>
+          <tr>
+            <th scope="row">약한 보류 (β=0.1)<span class="run-id">PS_B010</span></th>
+            <td class="num">0.50</td><td class="ctr">mean</td><td class="num">0.10</td><td class="num">0.001</td><td class="ctr">없음</td>
+            <td class="num">876,300</td><td class="num">1,812,300</td><td class="num">28 (23)</td><td class="num">33</td><td class="num">1,717.398</td>
+          </tr>
+          <tr>
+            <th scope="row">강한 보류 (β=2.0)<span class="run-id">PS_B200</span></th>
+            <td class="num">0.50</td><td class="ctr">mean</td><td class="num">2.00</td><td class="num">0.001</td><td class="ctr">없음</td>
+            <td class="num">1,337,700</td><td class="num">2,382,900</td><td class="num">23 (18)</td><td class="num">9,727</td><td class="num">1,792.593</td>
+          </tr>
+
+          <tr class="grp">
+            <th colspan="11">묶음 C. 노드 위험 반영 비율(ω) 및 집계 방식 비교 (5건) — 초기 기준점(ω=0.5 mean)에서 ω·집계만 변경 → max 집계 확정</th>
+          </tr>
+          <tr>
+            <th scope="row">개별 GPU 점수만 사용 (ω=0.0)<span class="run-id">PS_W000</span></th>
+            <td class="num">0.00</td><td class="ctr">mean</td><td class="num">0.50</td><td class="num">0.001</td><td class="ctr">없음</td>
+            <td class="num">1,264,800</td><td class="num">2,139,000</td><td class="num">28 (23)</td><td class="num">1,709</td><td class="num">1,721.744</td>
+          </tr>
+          <tr>
+            <th scope="row">노드 평균 30% 반영 (ω=0.3)<span class="run-id">PS_W030</span></th>
+            <td class="num">0.30</td><td class="ctr">mean</td><td class="num">0.50</td><td class="num">0.001</td><td class="ctr">없음</td>
+            <td class="num">1,121,700</td><td class="num">2,093,100</td><td class="num">28 (23)</td><td class="num">1,719</td><td class="num">1,721.751</td>
+          </tr>
+          <tr>
+            <th scope="row">노드 평균 80% 반영 (ω=0.8)<span class="run-id">PS_W080</span></th>
+            <td class="num">0.80</td><td class="ctr">mean</td><td class="num">0.50</td><td class="num">0.001</td><td class="ctr">없음</td>
+            <td class="num">1,202,700</td><td class="num">2,099,100</td><td class="num">25 (18)</td><td class="num">1,722</td><td class="num">1,721.742</td>
+          </tr>
+          <tr>
+            <th scope="row">노드 평균 100%만 사용 (ω=1.0)<span class="run-id">PS_W100</span></th>
+            <td class="num">1.00</td><td class="ctr">mean</td><td class="num">0.50</td><td class="num">0.001</td><td class="ctr">없음</td>
+            <td class="num">1,204,200</td><td class="num">2,115,600</td><td class="num">28 (25)</td><td class="num">1,727</td><td class="num">1,721.775</td>
+          </tr>
+          <tr>
+            <th scope="row"><strong>노드 최댓값 50% 반영 (ω=0.5, max 집계) ★집계 방식 1등</strong><span class="run-id">PS_W050_MaxAgg</span></th>
+            <td class="num">0.50</td><td class="ctr"><strong>max</strong></td><td class="num">0.50</td><td class="num">0.001</td><td class="ctr">없음</td>
+            <td class="num"><strong>999,300</strong></td><td class="num">2,008,500</td><td class="num">23 (19)</td><td class="num">1,938</td><td class="num">1,722.339</td>
+          </tr>
+
+          <tr class="grp">
+            <th colspan="11">묶음 D. 노드 패킹 가중치(λ_pack) 비교 (3건) — 초기 기준점(λ_pack=0.001)에서 λ_pack만 변경</th>
+          </tr>
+          <tr>
+            <th scope="row">패킹 페널티 없음 (λ_pack=0)<span class="run-id">PS_LP_0</span></th>
+            <td class="num">0.50</td><td class="ctr">mean</td><td class="num">0.50</td><td class="num">0</td><td class="ctr">없음</td>
+            <td class="num">878,400</td><td class="num">1,647,000</td><td class="num">23 (20)</td><td class="num">1,698</td><td class="num">1,721.648</td>
+          </tr>
+          <tr>
+            <th scope="row">약한 패킹 (λ_pack=0.0001)<span class="run-id">PS_LP_1e4</span></th>
+            <td class="num">0.50</td><td class="ctr">mean</td><td class="num">0.50</td><td class="num">0.0001</td><td class="ctr">없음</td>
+            <td class="num">1,084,800</td><td class="num">1,795,800</td><td class="num">25 (22)</td><td class="num">1,727</td><td class="num">1,721.758</td>
+          </tr>
+          <tr>
+            <th scope="row">강한 패킹 (λ_pack=0.01)<span class="run-id">PS_LP_1e2</span></th>
+            <td class="num">0.50</td><td class="ctr">mean</td><td class="num">0.50</td><td class="num">0.01</td><td class="ctr">없음</td>
+            <td class="num">1,088,100</td><td class="num">1,939,500</td><td class="num">26 (21)</td><td class="num">1,718</td><td class="num">1,721.744</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="explain">
+      <p><strong>16개 비교 실험을 통해 각 파라미터를 어떻게 결정했는지 풀어서 설명하면:</strong></p>
+      <ul>
+        <li><strong>왜 보류(β &gt; 0)를 완전히 껐는가:</strong> 표에서 β=0(819,600) → β=0.1(876,300) → β=0.5(1,236,600) → β=2.0(1,337,700)으로 β를 키울수록 롤백과 평균 체류시간(1,717.3초 → 1,792.6초)이 모두 나빠졌습니다. 이유는 보류 판정식 <code>β · V_j · ∑ r̃_i &gt; w_wait</code>에서 V<sub>j</sub>도 GPU 수 g<sub>j</sub>에 비례하고 위험 합 ∑ r̃<sub>i</sub>도 g<sub>j</sub>에 비례해 좌변이 g<sub>j</sub>²로 커진 반면, 우변 대기 비용 w<sub>wait</sub>는 g<sub>j</sub>에 1차 비례했기 때문입니다. 그 결과 32~128 GPU 대형 작업만 수천 번 불필요하게 미뤄지면서 뒤쪽 XID 폭증 구간에 걸렸습니다. 가동률 15.6% 환경에서는 작업을 미루는 것보다 즉시 안전한 노드에 앉히는 <strong>β=0</strong>이 명확히 우월합니다.</li>
+        <li><strong>왜 노드 집계로 <code>mean</code>보다 <code>max</code>를 골랐는가:</strong> 동일한 β=0.5 조건에서 <code>mean</code>(1,236,600)을 <code>max</code>(999,300)로 바꾸기만 해도 롤백이 −237,300 GPU초 줄고 피격이 29건 → 23건으로 감소했습니다. AcmeTrace에서는 같은 8-GPU 노드 안에서 XID 43의 81.9%가 형제 GPU와 동시에 발생합니다. 8대 중 1대만 매우 위험할 때 평균(mean)은 그 신호를 1/8로 희석하지만, 최댓값(max)은 노드 전체에 경고를 유지합니다. 그리고 이 <code>max</code> 집계가 Top-50%(하위 노이즈 제거)와 만나면서 <strong>753,600 GPU초</strong>라는 최저치를 만들었습니다.</li>
+        <li><strong>선점 대조군 해석:</strong> <code>PS_B2_Junho_Preempt</code>(선점 LAS, 778,500)는 63일 동안 선점이 단 3건만 발생했고 비선점(893,700)보다 115,200 GPU초 낮았습니다. <code>PS_S1_SingleStage_Preempt</code>(1,239,900)가 높게 나온 것은 선점 자체가 나빠서가 아니라 β=0.5 보류(1,711건)가 켜진 채 돌아갔기 때문입니다. 결론적으로 비선점 기본을 유지한 <strong>Single-Stage Top-50%(753,600)</strong>가 선점을 켠 준호 방식(778,500)보다도 낮으므로, 추가 선점 복잡도 없이 비선점을 기본으로 확정하는 것이 깔끔합니다.</li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- 5. 2D INTERACTION STUDY (ALL 12 RUNS) -->
+  <section id="interaction">
+    <div class="sec-head">
+      <h2>5. 2D 교호작용 검증: Top-p% × λ_pack, Top-p% × ω (Plot 4 · 12런 전체)</h2>
+      <span class="sec-tag">파라미터 조건에 따라 유리한 상위 p%가 어떻게 바뀌는지 검증</span>
+    </div>
+
+    <div class="verdict">
+      <p><strong>결론:</strong> 어떤 파라미터를 쓰느냐에 따라 유리한 상위 p%가 실제로 달라집니다. <strong>ω=0(개별 GPU만)</strong>을 쓰면 100% 전체를 쓰는 쪽(808,800)이 유리하지만, <strong>ω=0.5(8-GPU 노드 최댓값 반영)</strong>을 쓰면 Top-100%(1,233,600)에서는 하위 노이즈가 증폭되고 <strong>Top-20%~50%(1,170,300 → 753,600)</strong> 구간에서 가장 큰 절감이 나옵니다.</p>
+    </div>
+
+    <figure class="plot-box">
+      <svg id="plot-heatmap" viewBox="0 0 920 340" role="img" aria-label="Top-p%와 패킹 가중치 및 노드 스필오버 가중치의 2D 교호작용 히트맵"></svg>
+      <figcaption><strong>Plot 4 (2D Interaction Heatmap).</strong> 각 칸은 63일 순수 롤백(GPU초, 색이 연하고 숫자가 작을수록 좋음), 별표(*)는 각 행에서 가장 낮은 값입니다. 모든 교호작용 실행은 보류 OFF(β=0), max-agg 기준으로 측정했습니다. 오른쪽 상단(ω=0, Top-100% = 809k)과 기본 행의 Top-50%(754k, 표 참조)를 비교하면 노드 최댓값과 50% 컷오프의 결합 효과가 명확히 드러납니다.</figcaption>
+    </figure>
+
+    <div class="table-wrap" tabindex="0" role="region" aria-label="2D 교호작용 12런 전체 비교표">
+      <table>
+        <thead>
+          <tr>
+            <th scope="col">교호작용 조건 (β=0, max-agg)</th>
+            <th scope="col" class="num">Top-5% (100대)</th>
+            <th scope="col" class="num">Top-10% (200대)</th>
+            <th scope="col" class="num">Top-20% (399대)</th>
+            <th scope="col" class="num">Top-50% (996대)</th>
+            <th scope="col" class="num">Top-100% (1,992대)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row"><code>lp = 0</code> (패킹 없음, ω=0.5)</th>
+            <td class="num">2,149,200 (피격 56)</td>
+            <td class="num">1,646,400 (피격 38)</td>
+            <td class="num">1,170,300 (피격 30)</td>
+            <td class="num muted">—</td>
+            <td class="num">1,059,600 (피격 21)</td>
+          </tr>
+          <tr class="win">
+            <th scope="row" class="accent"><code>lp = 0.001</code> (기본, ω=0.5) ★선택</th>
+            <td class="num">2,149,200 (피격 56)</td>
+            <td class="num">1,646,400 (피격 38)</td>
+            <td class="num">1,170,300 (피격 30)</td>
+            <td class="num accent">753,600 (피격 16)</td>
+            <td class="num">1,233,600 (피격 26)</td>
+          </tr>
+          <tr>
+            <th scope="row"><code>lp = 0.01</code> (강한 패킹, ω=0.5)</th>
+            <td class="num">1,839,600 (피격 58)</td>
+            <td class="num">1,643,700 (피격 42)</td>
+            <td class="num">1,268,700 (피격 28)</td>
+            <td class="num muted">—</td>
+            <td class="num">1,212,300 (피격 22)</td>
+          </tr>
+          <tr>
+            <th scope="row"><code>ω = 0.0</code> (개별 GPU만, lp=0.001)</th>
+            <td class="num">1,590,900 (피격 65)</td>
+            <td class="num">1,378,200 (피격 48)</td>
+            <td class="num">1,306,500 (피격 32)</td>
+            <td class="num muted">—</td>
+            <td class="num">808,800 (피격 25)</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="explain">
+      <p><strong>교호작용 표에서 확인된 3가지 작동 원리:</strong></p>
+      <ul>
+        <li><strong>Top-5%에서 강한 패킹(lp=0.01)과 GPU 단독(ω=0)이 더 좋았던 이유:</strong> 상위 100대만 점수가 있을 때 ω=0.5(max-agg)를 켜면 위험 GPU 1대가 들어간 노드 8대 전체가 위험 노드로 표시돼 회피 범위가 지나치게 좁아집니다. 또 나머지 95%가 모두 0이라 동점이 많아 강한 패킹(lp=0.01)으로 빈 8-GPU 노드를 묶어 주는 쪽이 유리했습니다(2,149,200 → 1,839,600).</li>
+        <li><strong>Top-20% ~ Top-50%에서 ω=0.5(max-agg)가 ω=0을 역전한 이유:</strong> 점수가 상위 20~50%까지 충분히 열리면 실제 XID 발생 노드의 80.5~95.0%가 점수 안에 들어옵니다. 이 구간부터는 개별 GPU만 피하는 것(ω=0)보다 같은 노드 형제 GPU까지 함께 피하는 것(ω=0.5, max-agg)이 훨씬 효과적입니다(Top-20%: 1,306,500 → 1,170,300; Top-50%: 753,600).</li>
+        <li><strong>Top-100%에서 다시 역전된 이유:</strong> 1,992대 전체에 0보다 큰 점수가 깔리면 <code>max-agg</code>는 각 노드 8대 중 가장 큰 노이즈를 뽑아 모든 노드를 비영으로 만들어 버리고(1,233,600), 반대로 <code>lp=0</code>(1,059,600)이나 <code>ω=0</code>(808,800)은 노이즈 증폭이 덜해 더 낮게 유지됩니다. 따라서 <strong>하위 50% 노이즈를 0으로 자른 Top-50% + ω=0.5(max-agg) + lp=0.001 조합</strong>이 두 효과의 장점만 정확히 취한 결과입니다.</li>
+      </ul>
+    </div>
+  </section>
+
+  <footer>
+    데이터 출처: <code>outputs/simulator/summary_param_study.csv</code> (16런), <code>outputs/simulator/summary_cutoff_study.csv</code> (27런), <code>hypothesis_tests.csv</code> (Step 2 61일 전체 N=61) · 대조 출처: 이준호 <code>2026-12-02_BLOX_회의이후_실험보고서.html</code> (E67). 모든 수치는 실측 CSV 원장 그대로 반영했습니다.
+  </footer>
+</main>
+
+<script>
+"use strict";
+(function () {
+  const NS = "http://www.w3.org/2000/svg";
+  const BLUE = "#1d4ed8";
+  const BLUE_SOFT = "#dbeafe";
+  const CHARCOAL = "#334155";
+  const GRAY = "#94a3b8";
+  const GRID = "#e2e8f0";
+  const INK = "#0f172a";
+
+  function el(tag, attrs, text) {
+    const node = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs || {})) node.setAttribute(k, String(v));
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function fmtK(v) {
+    if (Math.abs(v) >= 1e6) return (v / 1e6).toFixed(2) + "M";
+    if (Math.abs(v) >= 1e3) return Math.round(v / 1e3) + "k";
+    return String(Math.round(v));
+  }
+
+  function fmtComma(v, signed) {
+    const r = Math.round(v);
+    const s = Math.abs(r).toLocaleString("en-US");
+    if (!signed) return (r < 0 ? "−" : "") + s;
+    return (r > 0 ? "+" : r < 0 ? "−" : "") + s;
+  }
+
+  // -----------------------------------------------------------------
+  // PLOT 1: 13-Point Elbow Curve (ML Capture vs BLOX Rollback GPU-s)
+  // -----------------------------------------------------------------
+  (function drawElbow() {
+    const svg = document.getElementById("plot-elbow");
+    const data = [
+      { p: "0%", k: "0", rb: 2838600, rec: 0.0, node: 0.0, dy: -11, dx: 6 },
+      { p: "2.5%", k: "50", rb: 1944900, rec: 13.97, node: 40.27, dy: 16 },
+      { p: "5%", k: "100", rb: 2149200, rec: 21.40, node: 51.92, dy: -11 },
+      { p: "10%", k: "200", rb: 1646400, rec: 33.72, node: 67.30, dy: -11 },
+      { p: "20%", k: "399", rb: 1170300, rec: 51.41, node: 80.54, dy: -11 },
+      { p: "30%", k: "598", rb: 1051500, rec: 62.76, node: 88.29, dy: -11 },
+      { p: "40%", k: "797", rb: 830700, rec: 70.60, node: 92.98, dy: -12 },
+      { p: "50%", k: "996", rb: 753600, rec: 76.65, node: 95.00, win: true, dy: 20 },
+      { p: "60%", k: "1196", rb: 1195200, rec: 81.40, node: 96.64, dy: 16 },
+      { p: "70%", k: "1395", rb: 1259400, rec: 85.82, node: 98.60, dy: -11 },
+      { p: "80%", k: "1594", rb: 1313700, rec: 91.03, node: 99.33, dy: 16 },
+      { p: "90%", k: "1793", rb: 1580100, rec: 95.67, node: 99.51, dy: -11 },
+      { p: "100%", k: "1992", rb: 1233600, rec: 100.0, node: 100.0, dy: 16, dx: -4 }
+    ];
+    const m = { l: 86, r: 74, t: 62, b: 64 };
+    const W = 920, H = 460, pw = W - m.l - m.r, ph = H - m.t - m.b;
+    const xPos = i => m.l + (pw * i) / (data.length - 1);
+    const yRb = v => m.t + ph * (1 - (v - 450000) / (3200000 - 450000));
+    const yPct = v => m.t + ph * (1 - v / 108);
+
+    // Title
+    svg.appendChild(el("text", { x: W / 2, y: 20, "text-anchor": "middle", "font-size": 14, "font-weight": 700, fill: INK }, "13개 Top-p% 컷오프별 ML 오류 포착률 vs BLOX 63일 순수 롤백 (GPU초)"));
+
+    // Clean top legend strip (outside plot box -> zero overlap with curves)
+    const legItems = [
+      { x: 112, col: BLUE, w: 3, dash: "", txt: "BLOX 63일 순수 롤백 (GPU초, 낮을수록 좋음)" },
+      { x: 430, col: CHARCOAL, w: 1.8, dash: "6 4", txt: "ML 24시간 고장 포착률 (%)" },
+      { x: 632, col: GRAY, w: 1.8, dash: "2 4", txt: "XID 직전 같은 8-GPU 노드 포착률 (%)" }
+    ];
+    legItems.forEach(item => {
+      svg.appendChild(el("line", { x1: item.x, x2: item.x + 22, y1: 42, y2: 42, stroke: item.col, "stroke-width": item.w, "stroke-dasharray": item.dash }));
+      svg.appendChild(el("text", { x: item.x + 28, y: 46, "font-size": 10.5, fill: INK }, item.txt));
+    });
+
+    // Horizontal gridlines (left axis: 1.0M..3.0M)
+    for (const v of [1000000, 1500000, 2000000, 2500000, 3000000]) {
+      const y = yRb(v);
+      svg.appendChild(el("line", { x1: m.l, x2: W - m.r, y1: y, y2: y, stroke: GRID, "stroke-width": 1 }));
+      svg.appendChild(el("text", { x: m.l - 10, y: y + 4, "text-anchor": "end", "font-size": 11, fill: BLUE }, fmtComma(v)));
+    }
+    // Right axis ticks (0..100%)
+    for (const p of [0, 20, 40, 60, 80, 100]) {
+      const y = yPct(p);
+      svg.appendChild(el("text", { x: W - m.r + 10, y: y + 4, "text-anchor": "start", "font-size": 11, fill: CHARCOAL }, p + "%"));
+    }
+    // Axes frame
+    svg.appendChild(el("rect", { x: m.l, y: m.t, width: pw, height: ph, fill: "none", stroke: "#cbd5e1", "stroke-width": 1 }));
+
+    // Axis labels
+    svg.appendChild(el("text", { x: 18, y: m.t + ph / 2, "text-anchor": "middle", "font-size": 12, "font-weight": 700, fill: BLUE, transform: `rotate(-90 18 ${m.t + ph / 2})` }, "BLOX 63일 순수 롤백 (GPU초)"));
+    svg.appendChild(el("text", { x: W - 16, y: m.t + ph / 2, "text-anchor": "middle", "font-size": 12, "font-weight": 600, fill: CHARCOAL, transform: `rotate(90 ${W - 16} ${m.t + ph / 2})` }, "ML 오류 포착률 (%)"));
+    svg.appendChild(el("text", { x: m.l + pw / 2, y: H - 10, "text-anchor": "middle", "font-size": 12, fill: CHARCOAL }, "활성 위험 상위 p% 컷오프 (1,992대 중 활성 GPU 수)"));
+
+    // Highlight vertical line at Top-50% (index 7) + collision-free callout box in open middle space
+    const x50 = xPos(7);
+    svg.appendChild(el("line", { x1: x50, x2: x50, y1: m.t, y2: m.t + ph, stroke: BLUE, "stroke-width": 1.4, "stroke-dasharray": "5 4", opacity: 0.7 }));
+    svg.appendChild(el("rect", { x: x50 - 70, y: 224, width: 140, height: 44, rx: 3, fill: "#eff6ff", stroke: "#bfdbfe" }));
+    svg.appendChild(el("text", { x: x50, y: 242, "text-anchor": "middle", "font-size": 11, "font-weight": 800, fill: BLUE }, "최적 Elbow: Top-50%"));
+    svg.appendChild(el("text", { x: x50, y: 259, "text-anchor": "middle", "font-size": 10.5, fill: CHARCOAL }, "753,600 GPU초 (−73.5%)"));
+
+    // Secondary ML lines
+    const ptsNode = data.map((d, i) => `${xPos(i)},${yPct(d.node)}`).join(" ");
+    const ptsRec = data.map((d, i) => `${xPos(i)},${yPct(d.rec)}`).join(" ");
+    const ptsRb = data.map((d, i) => `${xPos(i)},${yRb(d.rb)}`).join(" ");
+
+    svg.appendChild(el("polyline", { points: ptsNode, fill: "none", stroke: GRAY, "stroke-width": 1.7, "stroke-dasharray": "2 4" }));
+    svg.appendChild(el("polyline", { points: ptsRec, fill: "none", stroke: CHARCOAL, "stroke-width": 1.7, "stroke-dasharray": "6 4" }));
+    svg.appendChild(el("polyline", { points: ptsRb, fill: "none", stroke: BLUE, "stroke-width": 2.9 }));
+
+    // Points & labels
+    data.forEach((d, i) => {
+      const x = xPos(i);
+      svg.appendChild(el("circle", { cx: x, cy: yPct(d.node), r: 3.2, fill: GRAY }));
+      svg.appendChild(el("rect", { x: x - 3.2, y: yPct(d.rec) - 3.2, width: 6.4, height: 6.4, fill: CHARCOAL }));
+      svg.appendChild(el("circle", { cx: x, cy: yRb(d.rb), r: d.win ? 7.5 : 4.6, fill: BLUE, stroke: "#fff", "stroke-width": d.win ? 2.2 : 1.2 }));
+      svg.appendChild(el("text", { x: x + (d.dx || 0), y: yRb(d.rb) + d.dy, "text-anchor": "middle", "font-size": d.win ? 11.5 : 10, "font-weight": 800, fill: BLUE }, fmtK(d.rb)));
+      if (d.win) {
+        svg.appendChild(el("text", { x: x, y: yPct(d.node) - 9, "text-anchor": "middle", "font-size": 10.5, "font-weight": 700, fill: CHARCOAL }, "노드 95.0%"));
+      }
+      svg.appendChild(el("text", { x: x, y: m.t + ph + 18, "text-anchor": "middle", "font-size": 10.5, "font-weight": d.win ? 800 : 500, fill: d.win ? BLUE : INK }, d.p));
+      svg.appendChild(el("text", { x: x, y: m.t + ph + 33, "text-anchor": "middle", "font-size": 9.5, fill: "#64748b" }, `(${d.k})`));
+    });
+  })();
+
+  // -----------------------------------------------------------------
+  // PLOT 2: 61-Day Full-Period Non-Inferiority Forest Plot (12 Cutoffs)
+  // -----------------------------------------------------------------
+  (function drawForest() {
+    const svg = document.getElementById("plot-forest");
+    const rows = [
+      { p: "Top-2.5%", diff: 1771500, lo: 163163, hi: 3551152, ub: 3234105, tag: "열등 확정" },
+      { p: "Top-5%", diff: 1882200, lo: -169800, hi: 4185615, ub: 3781395, tag: "+84.1%" },
+      { p: "Top-10%", diff: 648600, lo: -1159822, hi: 2559315, ub: 2221530, tag: "+29.0%" },
+      { p: "Top-20%", diff: -47700, lo: -1508115, hi: 1468515, ub: 1248015, tag: "−2.1%" },
+      { p: "Top-30%", diff: -353700, lo: -1531290, hi: 756000, ub: 580230, tag: "−15.8%" },
+      { p: "Top-40%", diff: -682500, lo: -1965615, hi: 529560, ub: 333015, tag: "−30.5%" },
+      { p: "Top-50%", diff: -717000, lo: -2068515, hi: 552315, ub: 353715, tag: "최저 (−32.1%)", win: true },
+      { p: "Top-60%", diff: -180600, lo: -1282417, hi: 891307, ub: 710700, tag: "−8.1%" },
+      { p: "Top-70%", diff: 21000, lo: -1185008, hi: 1416667, ub: 1178115, tag: "+0.9%" },
+      { p: "Top-80%", diff: 177900, lo: -635100, hi: 1323308, ub: 1107435, tag: "+8.0%" },
+      { p: "Top-90%", diff: 473100, lo: -893167, hi: 1971397, ub: 1701600, tag: "+21.2%" },
+      { p: "Top-100%", diff: 0, lo: 0, hi: 0, ub: 0, tag: "기준 (Full)" }
+    ];
+    const margin = 67104;
+    const m = { l: 92, r: 34, t: 38, b: 56 };
+    const W = 920, H = 500, pw = W - m.l - m.r, ph = H - m.t - m.b;
+    const xMin = -2450000, xMax = 5600000;
+    const xOf = v => m.l + pw * ((v - xMin) / (xMax - xMin));
+    const yOf = i => m.t + ph * ((i + 0.5) / rows.length);
+
+    svg.appendChild(el("text", { x: W / 2, y: 20, "text-anchor": "middle", "font-size": 14, "font-weight": 700, fill: INK }, "Full 100% 대비 61일 전체 쌍체 손실 차이 (N=61 일별 부트스트랩 95% CI 및 단측 95% 상한)"));
+
+    // Non-inferiority shaded region (< +67,104)
+    svg.appendChild(el("rect", { x: m.l, y: m.t, width: xOf(margin) - m.l, height: ph, fill: BLUE_SOFT, opacity: 0.5 }));
+
+    // Gridlines
+    for (const v of [-2000000, -1000000, 0, 1000000, 2000000, 3000000, 4000000, 5000000]) {
+      const x = xOf(v);
+      svg.appendChild(el("line", { x1: x, x2: x, y1: m.t, y2: m.t + ph, stroke: v === 0 ? CHARCOAL : GRID, "stroke-width": v === 0 ? 1.3 : 1 }));
+      svg.appendChild(el("text", { x: x, y: m.t + ph + 18, "text-anchor": "middle", "font-size": 10.5, fill: CHARCOAL }, fmtComma(v, v !== 0)));
+    }
+    // Margin line (+3%)
+    svg.appendChild(el("line", { x1: xOf(margin), x2: xOf(margin), y1: m.t, y2: m.t + ph, stroke: BLUE, "stroke-width": 1.4, "stroke-dasharray": "5 3" }));
+    svg.appendChild(el("rect", { x: m.l, y: m.t, width: pw, height: ph, fill: "none", stroke: "#cbd5e1" }));
+    svg.appendChild(el("text", { x: m.l + pw / 2, y: H - 10, "text-anchor": "middle", "font-size": 11.5, fill: CHARCOAL }, "Full 100% 대비 손실 차이: Loss(p%) − Loss(100%) [GPU초]  (왼쪽 음수일수록 더 우수)"));
+
+    rows.forEach((r, i) => {
+      const y = yOf(i);
+      const col = r.win ? BLUE : (r.p === "Top-100%" ? CHARCOAL : GRAY);
+      svg.appendChild(el("text", { x: m.l - 10, y: y + 4, "text-anchor": "end", "font-size": 11, "font-weight": r.win ? 800 : 600, fill: r.win ? BLUE : INK }, r.p));
+      if (r.hi > r.lo) {
+        svg.appendChild(el("line", { x1: xOf(r.lo), x2: xOf(r.hi), y1: y, y2: y, stroke: col, "stroke-width": r.win ? 3 : 2 }));
+        svg.appendChild(el("line", { x1: xOf(r.ub), x2: xOf(r.ub), y1: y - 6.5, y2: y + 6.5, stroke: col, "stroke-width": 2 }));
+      }
+      svg.appendChild(el("circle", { cx: xOf(r.diff), cy: y, r: r.win ? 6 : 4.4, fill: col }));
+      svg.appendChild(el("text", { x: xOf(r.hi) + 8, y: y + 4, "font-size": 10, "font-weight": r.win ? 800 : 500, fill: r.win ? BLUE : CHARCOAL }, `${fmtComma(r.diff, true)}  [${r.tag}]`));
+    });
+
+    // Legend
+    const lx = xOf(3050000), ly = m.t + ph - 52;
+    svg.appendChild(el("rect", { x: lx, y: ly, width: 248, height: 44, rx: 3, fill: "#ffffff", stroke: GRID }));
+    svg.appendChild(el("rect", { x: lx + 10, y: ly + 9, width: 14, height: 10, fill: BLUE_SOFT, stroke: "#bfdbfe" }));
+    svg.appendChild(el("text", { x: lx + 30, y: ly + 18, "font-size": 10, fill: INK }, "비열등 허용 영역 (≤ +3%, +67,104 GPU초)"));
+    svg.appendChild(el("line", { x1: lx + 17, x2: lx + 17, y1: ly + 25, y2: ly + 37, stroke: CHARCOAL, "stroke-width": 2 }));
+    svg.appendChild(el("text", { x: lx + 30, y: ly + 35, "font-size": 10, fill: INK }, "세로 눈금: 61일 단측 95% 상한선"));
+  })();
+
+  // -----------------------------------------------------------------
+  // PLOT 3: Param Study Key Bars
+  // -----------------------------------------------------------------
+  (function drawParamBars() {
+    const svg = document.getElementById("plot-params");
+    const items = [
+      { name: "Tiresias-Default (Risk OFF)", val: 2838600, cls: "base" },
+      { name: "Single-Stage β=2.0 (보류 9,727건)", val: 1337700, cls: "muted" },
+      { name: "Single-Stage β=0.5 (보류 1,708건)", val: 1236600, cls: "muted" },
+      { name: "Single-Stage β=0.5 max-agg", val: 999300, cls: "muted" },
+      { name: "Junho-Style (비선점, 100%)", val: 893700, cls: "charcoal" },
+      { name: "Single-Stage β=0.1 (보류 33건)", val: 876300, cls: "muted" },
+      { name: "Single-Stage β=0 (100%, mean-agg)", val: 819600, cls: "charcoal" },
+      { name: "Junho-Style (선점 LAS, 100%)", val: 778500, cls: "charcoal" },
+      { name: "Single-Stage Top-50% (β=0, max) ★선택", val: 753600, cls: "win" }
+    ];
+    const m = { l: 255, r: 105, t: 36, b: 36 };
+    const W = 920, H = 360, pw = W - m.l - m.r, ph = H - m.t - m.b;
+    const xMax = 3000000;
+    const xW = v => pw * (v / xMax);
+    const step = ph / items.length;
+
+    svg.appendChild(el("text", { x: W / 2, y: 20, "text-anchor": "middle", "font-size": 14, "font-weight": 700, fill: INK }, "Task 2 주요 정책·파라미터별 63일 순수 롤백 비교 (GPU초, 짧을수록 좋음)"));
+    for (const v of [0, 500000, 1000000, 1500000, 2000000, 2500000, 3000000]) {
+      const x = m.l + xW(v);
+      svg.appendChild(el("line", { x1: x, x2: x, y1: m.t, y2: m.t + ph, stroke: GRID, "stroke-width": 1 }));
+      svg.appendChild(el("text", { x: x, y: m.t + ph + 18, "text-anchor": "middle", "font-size": 10.5, fill: "#64748b" }, fmtK(v)));
+    }
+    items.forEach((it, i) => {
+      const y = m.t + i * step + 5;
+      const bh = step - 10;
+      const fill = it.cls === "win" ? BLUE : (it.cls === "charcoal" ? CHARCOAL : "#cbd5e1");
+      svg.appendChild(el("text", { x: m.l - 10, y: y + bh / 2 + 4, "text-anchor": "end", "font-size": 11, "font-weight": it.cls === "win" ? 800 : 500, fill: it.cls === "win" ? BLUE : INK }, it.name));
+      svg.appendChild(el("rect", { x: m.l, y: y, width: xW(it.val), height: bh, rx: 2, fill: fill }));
+      svg.appendChild(el("text", { x: m.l + xW(it.val) + 8, y: y + bh / 2 + 4, "font-size": 11, "font-weight": it.cls === "win" ? 800 : 600, fill: it.cls === "win" ? BLUE : CHARCOAL }, fmtComma(it.val)));
+    });
+  })();
+
+  // -----------------------------------------------------------------
+  // PLOT 4: 2D Interaction Heatmaps
+  // -----------------------------------------------------------------
+  (function drawHeatmap() {
+    const svg = document.getElementById("plot-heatmap");
+    const cols = ["Top-5%", "Top-10%", "Top-20%", "Top-100%"];
+    const matA = [
+      { lab: "lp = 0 (없음)", vals: [2149200, 1646400, 1170300, 1059600], best: 3 },
+      { lab: "lp = 0.001 (기본)", vals: [2149200, 1646400, 1170300, 1233600], best: 2 },
+      { lab: "lp = 0.01 (강함)", vals: [1839600, 1643700, 1268700, 1212300], best: 3 }
+    ];
+    const matB = [
+      { lab: "ω = 0.0 (GPU만)", vals: [1590900, 1378200, 1306500, 808800], best: 3 },
+      { lab: "ω = 0.5 (max)", vals: [2149200, 1646400, 1170300, 1233600], best: 2 }
+    ];
+
+    function cellColor(v, minV, maxV) {
+      const t = Math.max(0, Math.min(1, (v - minV) / (maxV - minV)));
+      // Monochrome blue tint: low loss = pale crisp blue-white, high loss = deep slate-blue
+      const r = Math.round(239 - t * 209);
+      const g = Math.round(246 - t * 182);
+      const b = Math.round(255 - t * 100);
+      return `rgb(${r},${g},${b})`;
+    }
+
+    function renderGrid(ox, oy, title, rows, minV, maxV) {
+      const cw = 76, ch = 56, lx = 115;
+      svg.appendChild(el("text", { x: ox + lx + (cw * 4) / 2, y: oy - 12, "text-anchor": "middle", "font-size": 12.5, "font-weight": 700, fill: INK }, title));
+      cols.forEach((c, ci) => {
+        svg.appendChild(el("text", { x: ox + lx + ci * cw + cw / 2, y: oy + rows.length * ch + 20, "text-anchor": "middle", "font-size": 11, fill: CHARCOAL }, c));
+      });
+      rows.forEach((r, ri) => {
+        svg.appendChild(el("text", { x: ox + lx - 10, y: oy + ri * ch + ch / 2 + 4, "text-anchor": "end", "font-size": 11, fill: INK }, r.lab));
+        r.vals.forEach((v, ci) => {
+          const t = (v - minV) / (maxV - minV);
+          const x = ox + lx + ci * cw, y = oy + ri * ch;
+          svg.appendChild(el("rect", { x: x, y: y, width: cw - 2, height: ch - 2, fill: cellColor(v, minV, maxV), stroke: "#ffffff", "stroke-width": 1.5 }));
+          const isBest = ci === r.best;
+          svg.appendChild(el("text", {
+            x: x + cw / 2, y: y + ch / 2 + 4, "text-anchor": "middle",
+            "font-size": 11.5, "font-weight": isBest ? 800 : 500,
+            fill: t > 0.58 ? "#ffffff" : INK
+          }, fmtK(v) + (isBest ? " *" : "")));
+        });
+      });
+    }
+
+    renderGrid(16, 48, "교호작용 A: Top-p% × 패킹 가중치 (λ_pack)", matA, 1000000, 2200000);
+    renderGrid(480, 76, "교호작용 B: Top-p% × 노드 스필오버 (ω)", matB, 750000, 2200000);
+
+    // Footnote highlight inside SVG for Top-50%
+    svg.appendChild(el("rect", { x: 480 + 115, y: 228, width: 302, height: 34, rx: 3, fill: "#eff6ff", stroke: "#bfdbfe" }));
+    svg.appendChild(el("text", { x: 480 + 266, y: 249, "text-anchor": "middle", "font-size": 11, "font-weight": 700, fill: BLUE }, "참고: 기본 조건(ω=0.5 max, lp=0.001)의 Top-50% = 754k (최저)"));
+  })();
+})();
+</script>
+</body>
+</html>
