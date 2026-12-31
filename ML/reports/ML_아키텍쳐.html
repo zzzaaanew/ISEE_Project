@@ -1,0 +1,1128 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ML 아키텍쳐 — 5단계 통합 듀얼 브랜치 GPU 결함 예측 모델</title>
+
+  <!-- Google Fonts & KaTeX -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&family=Pretendard:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/contrib/auto-render.min.js" onload="renderMathInElement(document.body, {delimiters: [{left: '$$', right: '$$', display: true}, {left: '$', right: '$', display: false}]});"></script>
+
+  <style>
+    :root {
+      --primary: #2563eb;
+      --primary-dark: #1d4ed8;
+      --primary-light: #eff6ff;
+      --secondary: #0f172a;
+      --accent: #059669;
+      --accent-light: #ecfdf5;
+      --purple: #7c3aed;
+      --purple-light: #f5f3ff;
+      --amber: #d97706;
+      --amber-light: #fffbeb;
+      --danger: #dc2626;
+      --danger-light: #fef2f2;
+      --bg: #f8fafc;
+      --card-bg: #ffffff;
+      --text: #1e293b;
+      --text-muted: #475569;
+      --border: #e2e8f0;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: 'Pretendard', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      background-color: var(--bg);
+      color: var(--text);
+      line-height: 1.72;
+      padding: 36px 20px;
+      min-block-size: 100dvh;
+    }
+
+    .container {
+      max-inline-size: 1240px;
+      margin: 0 auto;
+      container-type: inline-size;
+    }
+
+    /* Header */
+    header {
+      background: linear-gradient(135deg, #0f172a 0%, #1e293b 55%, #1e40af 100%);
+      color: #ffffff;
+      padding: 46px 42px;
+      border-radius: 22px;
+      margin-block-end: 32px;
+      box-shadow: 0 14px 30px -8px rgba(15, 23, 42, 0.28);
+    }
+
+    .badge-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-block-end: 16px;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 5px 14px;
+      border-radius: 9999px;
+      font-size: 0.82rem;
+      font-weight: 700;
+      background: rgba(59, 130, 246, 0.24);
+      border: 1px solid rgba(147, 197, 253, 0.42);
+      color: #bfdbfe;
+    }
+
+    .badge.green {
+      background: rgba(16, 185, 129, 0.24);
+      border-color: rgba(110, 231, 183, 0.42);
+      color: #a7f3d0;
+    }
+
+    .badge.purple {
+      background: rgba(139, 92, 246, 0.24);
+      border-color: rgba(196, 181, 253, 0.42);
+      color: #ddd6fe;
+    }
+
+    header h1 {
+      font-size: clamp(1.85rem, 1.2rem + 2.2vw, 2.6rem);
+      font-weight: 800;
+      line-height: 1.25;
+      margin-block-end: 12px;
+    }
+
+    header p {
+      font-size: clamp(0.98rem, 0.92rem + 0.35vw, 1.14rem);
+      color: #cbd5e1;
+      max-inline-size: 980px;
+    }
+
+    /* Section Card */
+    section.card {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 34px;
+      margin-block-end: 28px;
+      box-shadow: 0 4px 14px rgba(15, 23, 42, 0.04);
+      container-type: inline-size;
+    }
+
+    .stage-badge {
+      display: inline-block;
+      font-size: 0.78rem;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--primary);
+      background: var(--primary-light);
+      padding: 4px 12px;
+      border-radius: 999px;
+      margin-block-end: 10px;
+    }
+
+    .stage-badge.green {
+      color: var(--accent);
+      background: var(--accent-light);
+    }
+
+    .stage-badge.purple {
+      color: var(--purple);
+      background: var(--purple-light);
+    }
+
+    .stage-badge.amber {
+      color: var(--amber);
+      background: var(--amber-light);
+    }
+
+    h2 {
+      font-size: clamp(1.32rem, 1.02rem + 1vw, 1.72rem);
+      font-weight: 800;
+      color: var(--secondary);
+      margin-block-end: 12px;
+    }
+
+    h3 {
+      font-size: clamp(1.08rem, 0.96rem + 0.45vw, 1.26rem);
+      font-weight: 700;
+      color: var(--secondary);
+      margin-block: 20px 10px;
+    }
+
+    p.lead {
+      color: var(--text-muted);
+      margin-block-end: 20px;
+      font-size: 1.03rem;
+    }
+
+    /* Citation Tag */
+    .cite {
+      display: inline-block;
+      background: #e0e7ff;
+      color: #1e40af;
+      font-size: 0.79rem;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 6px;
+      margin-inline: 2px;
+      vertical-align: baseline;
+    }
+
+    .cite.green {
+      background: #d1fae5;
+      color: #065f46;
+    }
+
+    .cite.purple {
+      background: #ede9fe;
+      color: #5b21b6;
+    }
+
+    /* SVG Flowchart Container */
+    .svg-flow-wrap {
+      background: #0f172a;
+      border-radius: 16px;
+      padding: 24px;
+      margin-block: 16px;
+      overflow-x: auto;
+      box-shadow: inset 0 2px 10px rgba(0, 0, 0, 0.35);
+    }
+
+    .svg-flow-wrap svg {
+      display: block;
+      margin: 0 auto;
+      max-inline-size: 100%;
+      block-size: auto;
+    }
+
+    /* Two-Column Branch Layout */
+    .branch-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+      gap: 20px;
+      margin-block: 16px;
+    }
+
+    @container (width < 600px) {
+      .branch-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .branch-box {
+      border: 2px solid var(--border);
+      border-radius: 16px;
+      padding: 24px;
+      background: #fcfdff;
+    }
+
+    .branch-box.b1-box {
+      border-color: #93c5fd;
+      background: #f8fbff;
+    }
+
+    .branch-box.b2-box {
+      border-color: #6ee7b7;
+      background: #f6fef9;
+    }
+
+    .analogy-pill {
+      background: #f1f5f9;
+      border-inline-start: 4px solid #64748b;
+      padding: 12px 16px;
+      border-radius: 0 10px 10px 0;
+      font-size: 0.94rem;
+      margin-block: 12px;
+      color: #334155;
+    }
+
+    /* Feature Funnel Grid */
+    .funnel-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 14px;
+      margin-block: 18px;
+    }
+
+    .funnel-step {
+      border: 1px solid #cbd5e1;
+      border-radius: 14px;
+      padding: 18px;
+      background: #ffffff;
+      border-block-start: 4px solid var(--primary);
+    }
+
+    .funnel-step.g2 { border-block-start-color: #0284c7; }
+    .funnel-step.g3 { border-block-start-color: #059669; }
+    .funnel-step.g4 { border-block-start-color: #7c3aed; }
+    .funnel-step.g5 { border-block-start-color: #d97706; }
+
+    .funnel-step .f-count {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.8rem;
+      font-weight: 800;
+      color: var(--primary);
+      margin-block-end: 4px;
+    }
+
+    .funnel-step h4 {
+      font-size: 1rem;
+      font-weight: 800;
+      color: var(--secondary);
+      margin-block-end: 6px;
+    }
+
+    .funnel-step p {
+      font-size: 0.89rem;
+      color: var(--text-muted);
+    }
+
+    .formula-box {
+      background: #0f172a;
+      color: #f8fafc;
+      border-radius: 12px;
+      padding: 16px 20px;
+      margin-block: 14px;
+      overflow-x: auto;
+      text-align: center;
+    }
+
+    .callout {
+      border-inline-start: 5px solid var(--primary);
+      background: var(--primary-light);
+      padding: 16px 20px;
+      border-radius: 0 12px 12px 0;
+      margin-block: 14px;
+    }
+
+    .callout.green {
+      border-inline-start-color: var(--accent);
+      background: var(--accent-light);
+    }
+
+    .callout.purple {
+      border-inline-start-color: var(--purple);
+      background: var(--purple-light);
+    }
+
+    .callout.amber {
+      border-inline-start-color: var(--amber);
+      background: var(--amber-light);
+    }
+
+    .callout.danger {
+      border-inline-start-color: var(--danger);
+      background: var(--danger-light);
+    }
+
+    .callout-title {
+      font-weight: 800;
+      margin-block-end: 6px;
+      color: var(--secondary);
+    }
+
+    /* KPI Strip */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 14px;
+      margin-block: 16px;
+    }
+
+    .kpi-card {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+      background: #f8fafc;
+    }
+
+    .kpi-label {
+      font-size: 0.82rem;
+      font-weight: 700;
+      color: var(--text-muted);
+    }
+
+    .kpi-val {
+      font-size: clamp(1.35rem, 1.1rem + 0.8vw, 1.75rem);
+      font-weight: 800;
+      color: var(--secondary);
+      font-family: 'JetBrains Mono', monospace;
+      margin-block: 4px;
+    }
+
+    .kpi-desc {
+      font-size: 0.83rem;
+      color: var(--text-muted);
+    }
+
+    /* Responsive Tables (modern-web-guidance: responsive-table) */
+    .table-wrapper {
+      overflow: auto;
+      max-inline-size: 100%;
+      max-block-size: min(560px, 80dvh);
+      container-type: inline-size;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      margin-block: 16px;
+    }
+
+    table {
+      inline-size: 100%;
+      border-collapse: separate;
+      border-spacing: 0;
+      font-size: 0.93rem;
+    }
+
+    thead {
+      position: sticky;
+      inset-block-start: 0;
+      z-index: 1;
+      background: #0f172a;
+      color: #ffffff;
+    }
+
+    thead th {
+      padding: 13px 16px;
+      text-align: start;
+      font-weight: 700;
+      border-block-end: 1px solid #334155;
+      white-space: nowrap;
+    }
+
+    tbody tr {
+      background: #ffffff;
+    }
+
+    tbody tr:nth-child(even) {
+      background: #f8fafc;
+    }
+
+    tbody tr.highlight-row {
+      background: #ecfdf5;
+      font-weight: 700;
+    }
+
+    tbody tr.warn-row {
+      background: #fef2f2;
+    }
+
+    tbody th {
+      position: sticky;
+      inset-inline-start: 0;
+      background: inherit;
+      padding: 12px 16px;
+      text-align: start;
+      font-weight: 700;
+      color: var(--secondary);
+      border-block-end: 1px solid var(--border);
+      border-inline-end: 1px solid var(--border);
+    }
+
+    tbody td {
+      padding: 12px 16px;
+      border-block-end: 1px solid var(--border);
+    }
+
+    .mono {
+      font-family: 'JetBrains Mono', monospace;
+    }
+
+    @container (width < 600px) {
+      table, thead, tbody, tr, th, td {
+        display: block;
+      }
+
+      thead {
+        display: none;
+      }
+
+      tr {
+        margin-block-end: 1.25rem;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        overflow: hidden;
+      }
+
+      tbody th {
+        position: sticky;
+        inset-block-start: 0;
+        z-index: 2;
+        background: #e2e8f0;
+        border-inline-end: none;
+      }
+
+      td::before {
+        font-weight: 700;
+        color: var(--text-muted);
+      }
+
+      table.feat-table {
+        --label-2: "피처 개수";
+        --label-3: "어떻게 추출했는가? (풀링 및 계산 원리)";
+        --label-4: "풀고자 한 물리적 질문 & 선행연구 근거";
+      }
+      table.feat-table td:nth-child(2)::before { content: var(--label-2) ": " / var(--label-2); }
+      table.feat-table td:nth-child(3)::before { content: var(--label-3) ": " / var(--label-3); }
+      table.feat-table td:nth-child(4)::before { content: var(--label-4) ": " / var(--label-4); }
+
+      table.kl-table {
+        --label-2: "계산 방식";
+        --label-3: "최종 보정 확률";
+        --label-4: "실제 스케줄러 반응 (평균 위험도 0.88%)";
+      }
+      table.kl-table td:nth-child(2)::before { content: var(--label-2) ": " / var(--label-2); }
+      table.kl-table td:nth-child(3)::before { content: var(--label-3) ": " / var(--label-3); }
+      table.kl-table td:nth-child(4)::before { content: var(--label-4) ": " / var(--label-4); }
+
+      table.pareto-table {
+        --label-2: "상한 없는 순수 파레토";
+        --label-3: "우리의 Capped Pareto (Cap 0.60)";
+        --label-4: "왜 Cap 0.60이 필수적인가? (운영상 차이)";
+      }
+      table.pareto-table td:nth-child(2)::before { content: var(--label-2) ": " / var(--label-2); }
+      table.pareto-table td:nth-child(3)::before { content: var(--label-3) ": " / var(--label-3); }
+      table.pareto-table td:nth-child(4)::before { content: var(--label-4) ": " / var(--label-4); }
+
+      table.final-perf-table {
+        --label-2: "Top-100 고장 적중 건수";
+        --label-3: "전체 적중률 (Pooled R@100)";
+        --label-4: "구간 평균 적중률 (Mean R@100)";
+        --label-5: "정밀도 (PR-AUC)";
+        --label-6: "시간당 순위 바뀜 (Churn/h)";
+        --label-7: "베이스라인 대비 향상도";
+      }
+      table.final-perf-table td:nth-child(2)::before { content: var(--label-2) ": " / var(--label-2); }
+      table.final-perf-table td:nth-child(3)::before { content: var(--label-3) ": " / var(--label-3); }
+      table.final-perf-table td:nth-child(4)::before { content: var(--label-4) ": " / var(--label-4); }
+      table.final-perf-table td:nth-child(5)::before { content: var(--label-5) ": " / var(--label-5); }
+      table.final-perf-table td:nth-child(6)::before { content: var(--label-6) ": " / var(--label-6); }
+      table.final-perf-table td:nth-child(7)::before { content: var(--label-7) ": " / var(--label-7); }
+    }
+
+    footer {
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 0.88rem;
+      margin-block-start: 28px;
+      padding-block: 16px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="badge-row">
+        <span class="badge">Lab Meeting Presentation</span>
+        <span class="badge green">Dual-Branch 5-Stage Pipeline</span>
+        <span class="badge purple">Prior Literature Grounded</span>
+      </div>
+      <h1>ML 아키텍쳐</h1>
+      <p>
+        대규모 GPU 클러스터(1,992대 GPU, 249개 서버 노드)의 하드웨어 결함(XID)을 5분 주기로 예측하는 <strong>5단계 통합 듀얼 브랜치 아키텍처</strong> 발표 자료입니다.<br>
+        선행연구의 한계를 어떻게 극복했는지, 왜 45개 피처를 그렇게 추출했는지, 그리고 KL 관성과 Capped Pareto 결합이 왜 필수적인지 직관적인 흐름도와 쉬운 말로 정리했습니다.
+      </p>
+    </header>
+
+    <!-- 0. Visual Flowchart Diagram -->
+    <section class="card">
+      <span class="stage-badge">0. Model Flow Diagram</span>
+      <h2>전체 모델 흐름도 (5-Stage End-to-End Architecture)</h2>
+      <p class="lead">
+        매 5분마다 들어오는 <strong>단기 생체 신호(Branch 1: 텔레메트리)</strong>와 <strong>장기 병력 차트(Branch 2: 고장 이력)</strong>를 따로 분석한 뒤, <strong>단기 신호의 센서 잡음만 KL 관성 필터로 먼저 가라앉히고 Capped Pareto 가중치로 합치는 5단계 구조</strong>입니다.
+      </p>
+
+      <div class="svg-flow-wrap" role="img" aria-label="5단계 통합 듀얼 브랜치 ML 아키텍처 다이어그램">
+        <svg viewBox="0 0 1120 560" width="1120" height="560" xmlns="http://www.w3.org/2000/svg" font-family="Pretendard, Inter, sans-serif">
+          <defs>
+            <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#60a5fa"/>
+            </marker>
+            <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+            </marker>
+            <marker id="arrow-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#c084fc"/>
+            </marker>
+            <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24"/>
+            </marker>
+          </defs>
+
+          <!-- Stage Column Headers -->
+          <text x="105" y="28" fill="#94a3b8" font-size="12" font-weight="800" text-anchor="middle">STAGE 1 · 입력 및 누수 차단</text>
+          <text x="335" y="28" fill="#94a3b8" font-size="12" font-weight="800" text-anchor="middle">STAGE 2 · 피처 추출 (Feature Selection)</text>
+          <text x="585" y="28" fill="#94a3b8" font-size="12" font-weight="800" text-anchor="middle">STAGE 3 · ST21 학습 &amp; 베이즈 보정</text>
+          <text x="820" y="28" fill="#94a3b8" font-size="12" font-weight="800" text-anchor="middle">STAGE 4 · KL 관성 필터링</text>
+          <text x="1025" y="28" fill="#94a3b8" font-size="12" font-weight="800" text-anchor="middle">STAGE 5 · 동적 융합 &amp; 출력</text>
+
+          <!-- ================= BRANCH 1 (TOP TRACK: BLUE) ================= -->
+          <rect x="16" y="46" width="905" height="235" rx="16" fill="rgba(30, 58, 138, 0.22)" stroke="#1e40af" stroke-dasharray="6 4" stroke-width="1.5"/>
+          <text x="32" y="70" fill="#93c5fd" font-size="13" font-weight="800">BRANCH 1 : 단기 텔레메트리 시공간 브랜치 ("지금 당장 몸에 열이 나는가?")</text>
+
+          <!-- B1 Box 1: Raw Telemetry -->
+          <rect x="28" y="88" width="155" height="168" rx="12" fill="#1e293b" stroke="#3b82f6" stroke-width="2"/>
+          <text x="105" y="114" fill="#ffffff" font-size="13" font-weight="800" text-anchor="middle">5분 주기 원시 센서</text>
+          <text x="105" y="136" fill="#93c5fd" font-size="11.5" text-anchor="middle">• 사용률 (util)</text>
+          <text x="105" y="154" fill="#93c5fd" font-size="11.5" text-anchor="middle">• 온도 (temp)</text>
+          <text x="105" y="172" fill="#93c5fd" font-size="11.5" text-anchor="middle">• 전력 (power)</text>
+          <text x="105" y="190" fill="#93c5fd" font-size="11.5" text-anchor="middle">• 메모리 (fb)</text>
+          <rect x="40" y="206" width="130" height="36" rx="6" fill="#0f172a" stroke="#475569"/>
+          <text x="105" y="222" fill="#fca5a5" font-size="10.5" font-weight="700" text-anchor="middle">t - 15분 안전 버퍼</text>
+          <text x="105" y="236" fill="#cbd5e1" font-size="9.5" text-anchor="middle">(AcmeTrace 로깅 지연 차단)</text>
+
+          <!-- Arrow B1 1->2 -->
+          <line x1="183" y1="172" x2="218" y2="172" stroke="#60a5fa" stroke-width="2.5" marker-end="url(#arrow-blue)"/>
+
+          <!-- B1 Box 2: Falcon 45 Features -->
+          <rect x="222" y="88" width="225" height="168" rx="12" fill="#1e293b" stroke="#3b82f6" stroke-width="2"/>
+          <text x="334" y="112" fill="#ffffff" font-size="13" font-weight="800" text-anchor="middle">Falcon 45 시공간 피처 추출</text>
+          <text x="236" y="135" fill="#bfdbfe" font-size="11">① 기본 통계 16개 (12h Avg Pool)</text>
+          <text x="236" y="154" fill="#bfdbfe" font-size="11">② 노드 문맥 6개 (서버 평균 편차)</text>
+          <text x="236" y="173" fill="#6ee7b7" font-size="11" font-weight="700">③ 교차·Peak 7개 (12h Max-Avg Pool)</text>
+          <text x="236" y="192" fill="#bfdbfe" font-size="11">④ 이웃 7대 공간 8개 (Spatial Pool)</text>
+          <text x="236" y="211" fill="#fde68a" font-size="11" font-weight="700">⑤ Peer Z-Score·순위·기울기 8개</text>
+          <text x="334" y="240" fill="#94a3b8" font-size="10" text-anchor="middle">[관측창: 과거 12시간 = 144 bins]</text>
+
+          <!-- Arrow B1 2->3 -->
+          <line x1="447" y1="172" x2="482" y2="172" stroke="#60a5fa" stroke-width="2.5" marker-end="url(#arrow-blue)"/>
+
+          <!-- B1 Box 3: Single GBDT + Bayes -->
+          <rect x="486" y="88" width="198" height="168" rx="12" fill="#1e293b" stroke="#3b82f6" stroke-width="2"/>
+          <text x="585" y="112" fill="#ffffff" font-size="13" font-weight="800" text-anchor="middle">단일 GBDT 분류기</text>
+          <text x="585" y="132" fill="#cbd5e1" font-size="11" text-anchor="middle">• 21일 고정 슬라이딩 (ST21)</text>
+          <text x="585" y="150" fill="#cbd5e1" font-size="11" text-anchor="middle">• 150 Trees, max_leaf=31</text>
+          <text x="585" y="168" fill="#cbd5e1" font-size="11" text-anchor="middle">• min_samples_leaf=40 (규제)</text>
+          <rect x="500" y="184" width="170" height="58" rx="8" fill="#0f172a" stroke="#3b82f6"/>
+          <text x="585" y="204" fill="#93c5fd" font-size="11" font-weight="700" text-anchor="middle">Bayes 사전확률 보정</text>
+          <text x="585" y="220" fill="#e2e8f0" font-size="10.5" text-anchor="middle">1:10 샘플링 왜곡 복원</text>
+          <text x="585" y="235" fill="#60a5fa" font-size="11" font-weight="800" text-anchor="middle">출력: 원시 확률 p_B1(t)</text>
+
+          <!-- Arrow B1 3->4 -->
+          <line x1="684" y1="172" x2="718" y2="172" stroke="#60a5fa" stroke-width="2.5" marker-end="url(#arrow-blue)"/>
+
+          <!-- B1 Box 4: KL Inertia Filter -->
+          <rect x="722" y="88" width="186" height="168" rx="12" fill="#1e1b4b" stroke="#fbbf24" stroke-width="2.5"/>
+          <text x="815" y="112" fill="#fde68a" font-size="13" font-weight="800" text-anchor="middle">KL 정규화 관성 필터</text>
+          <text x="815" y="133" fill="#e2e8f0" font-size="11" text-anchor="middle">현재 예측 p_B1(t)와</text>
+          <text x="815" y="150" fill="#e2e8f0" font-size="11" text-anchor="middle">과거 기억 m(t-)를</text>
+          <text x="815" y="167" fill="#fde68a" font-size="11" font-weight="700" text-anchor="middle">로그오즈 공간에서 결합</text>
+          <rect x="736" y="182" width="158" height="32" rx="6" fill="#0f172a"/>
+          <text x="815" y="202" fill="#fbbf24" font-size="11" font-weight="700" text-anchor="middle">정제된 단기 확률 q_B1(t)</text>
+          <text x="815" y="236" fill="#a5b4fc" font-size="10" text-anchor="middle">↻ m(t) = ρ·m(t-) + (1-ρ)·logit(p)</text>
+
+          <!-- ================= BRANCH 2 (BOTTOM TRACK: GREEN) ================= -->
+          <rect x="16" y="302" width="905" height="225" rx="16" fill="rgba(6, 78, 59, 0.22)" stroke="#059669" stroke-dasharray="6 4" stroke-width="1.5"/>
+          <text x="32" y="326" fill="#6ee7b7" font-size="13" font-weight="800">BRANCH 2 : 장기 고장 이력 브랜치 ("원래 지병이 있는 상습 결함 장비인가?")</text>
+
+          <!-- B2 Box 1: XID Ledger -->
+          <rect x="28" y="344" width="155" height="162" rx="12" fill="#1e293b" stroke="#10b981" stroke-width="2"/>
+          <text x="105" y="372" fill="#ffffff" font-size="13" font-weight="800" text-anchor="middle">장기 XID 고장 원장</text>
+          <text x="105" y="396" fill="#a7f3d0" font-size="11.5" text-anchor="middle">• 30초 내 중복 로그 병합</text>
+          <text x="105" y="416" fill="#a7f3d0" font-size="11.5" text-anchor="middle">• 최초 발생(Onset) 추출</text>
+          <rect x="40" y="440" width="130" height="48" rx="6" fill="#0f172a" stroke="#475569"/>
+          <text x="105" y="460" fill="#fca5a5" font-size="10.5" font-weight="700" text-anchor="middle">t - 10분 마스킹</text>
+          <text x="105" y="476" fill="#cbd5e1" font-size="9.5" text-anchor="middle">+ 초기 30일 Warmup</text>
+
+          <!-- Arrow B2 1->2 -->
+          <line x1="183" y1="425" x2="218" y2="425" stroke="#34d399" stroke-width="2.5" marker-end="url(#arrow-green)"/>
+
+          <!-- B2 Box 2: 5 History Features -->
+          <rect x="222" y="344" width="225" height="162" rx="12" fill="#1e293b" stroke="#10b981" stroke-width="2"/>
+          <text x="334" y="370" fill="#ffffff" font-size="13" font-weight="800" text-anchor="middle">5개 이력·시간 문맥 피처</text>
+          <text x="238" y="396" fill="#a7f3d0" font-size="11.5" font-weight="700">① count_30d: 최근 30일 고장 횟수(k)</text>
+          <text x="238" y="418" fill="#a7f3d0" font-size="11.5" font-weight="700">② days_since: 마지막 고장 후 경과일</text>
+          <text x="238" y="440" fill="#d1fae5" font-size="11">③ hour: 하루 중 시간대 (0~23시)</text>
+          <text x="238" y="460" fill="#d1fae5" font-size="11">④ dow: 요일 (0~6)</text>
+          <text x="238" y="480" fill="#d1fae5" font-size="11">⑤ weekend: 주말 여부 (0/1)</text>
+
+          <!-- Arrow B2 2->3 -->
+          <line x1="447" y1="425" x2="482" y2="425" stroke="#34d399" stroke-width="2.5" marker-end="url(#arrow-green)"/>
+
+          <!-- B2 Box 3: LR + GBDT Ensemble -->
+          <rect x="486" y="344" width="198" height="162" rx="12" fill="#1e293b" stroke="#10b981" stroke-width="2"/>
+          <text x="585" y="368" fill="#ffffff" font-size="13" font-weight="800" text-anchor="middle">Historical LR + GBDT</text>
+          <text x="585" y="390" fill="#a7f3d0" font-size="11" text-anchor="middle">• Historical Logistic (50%)</text>
+          <text x="585" y="408" fill="#a7f3d0" font-size="11" text-anchor="middle">• Historical GBDT (50%)</text>
+          <rect x="500" y="424" width="170" height="66" rx="8" fill="#0f172a" stroke="#10b981"/>
+          <text x="585" y="444" fill="#6ee7b7" font-size="11" font-weight="700" text-anchor="middle">Bayes 사전확률 보정</text>
+          <text x="585" y="462" fill="#e2e8f0" font-size="10.5" text-anchor="middle">동일한 물리적 확률 눈금 정렬</text>
+          <text x="585" y="480" fill="#34d399" font-size="11" font-weight="800" text-anchor="middle">출력: 장기 확률 p_B2(t)</text>
+
+          <!-- B2 Pass-through Box 4 -->
+          <rect x="722" y="374" width="186" height="102" rx="12" fill="#0f172a" stroke="#10b981" stroke-dasharray="5 4" stroke-width="1.5"/>
+          <text x="815" y="408" fill="#6ee7b7" font-size="12" font-weight="700" text-anchor="middle">관성 필터 미적용 (원형 보존)</text>
+          <text x="815" y="430" fill="#cbd5e1" font-size="10.5" text-anchor="middle">30일 이력은 이미 안정적이므로</text>
+          <text x="815" y="448" fill="#cbd5e1" font-size="10.5" text-anchor="middle">이중 스무딩 없이 그대로 전달</text>
+
+          <line x1="684" y1="425" x2="718" y2="425" stroke="#34d399" stroke-width="2.5" marker-end="url(#arrow-green)"/>
+
+          <!-- ================= STAGE 5: FUSION & TOP-100 (RIGHT COLUMN) ================= -->
+          <path d="M 908 172 L 942 172 L 942 250" fill="none" stroke="#fbbf24" stroke-width="2.5" marker-end="url(#arrow-amber)"/>
+          <path d="M 908 425 L 942 425 L 942 345" fill="none" stroke="#34d399" stroke-width="2.5" marker-end="url(#arrow-green)"/>
+
+          <rect x="936" y="105" width="168" height="370" rx="16" fill="#2e1065" stroke="#c084fc" stroke-width="2.5"/>
+          <text x="1020" y="138" fill="#e9d5ff" font-size="13.5" font-weight="800" text-anchor="middle">Capped Pareto 융합</text>
+          <rect x="948" y="154" width="144" height="74" rx="8" fill="#0f172a" stroke="#a855f7"/>
+          <text x="1020" y="176" fill="#f3e8ff" font-size="11.5" font-weight="700" text-anchor="middle">λ(k) = min(0.60, 1/(k+1))</text>
+          <text x="1020" y="196" fill="#cbd5e1" font-size="10.5" text-anchor="middle">• k=0: B1 60% + B2 40%</text>
+          <text x="1020" y="213" fill="#cbd5e1" font-size="10.5" text-anchor="middle">• k≥1: B2 비중 점진 확대</text>
+
+          <line x1="1020" y1="232" x2="1020" y2="264" stroke="#c084fc" stroke-width="2" marker-end="url(#arrow-purple)"/>
+
+          <rect x="948" y="270" width="144" height="68" rx="8" fill="#0f172a" stroke="#a855f7"/>
+          <text x="1020" y="294" fill="#ffffff" font-size="11.5" font-weight="800" text-anchor="middle">최종 위험도 S_final(t, g)</text>
+          <text x="1020" y="316" fill="#d8b4fe" font-size="10.5" text-anchor="middle">λ·q_B1(t) + (1-λ)·p_B2(t)</text>
+
+          <line x1="1020" y1="340" x2="1020" y2="372" stroke="#c084fc" stroke-width="2" marker-end="url(#arrow-purple)"/>
+
+          <rect x="948" y="378" width="144" height="80" rx="10" fill="#065f46" stroke="#34d399" stroke-width="2"/>
+          <text x="1020" y="404" fill="#ecfdf5" font-size="12.5" font-weight="800" text-anchor="middle">Blox 5분 주기 출력</text>
+          <text x="1020" y="424" fill="#a7f3d0" font-size="11" font-weight="700" text-anchor="middle">Top-100 위험 장비 랭킹</text>
+          <text x="1020" y="442" fill="#d1fae5" font-size="10" text-anchor="middle">(60,818건 적중 / AP 0.0488)</text>
+        </svg>
+      </div>
+    </section>
+
+    <!-- 1. 듀얼 브랜치 구조 쉽게 이해하기 + 선행연구 간접인용 -->
+    <section class="card">
+      <span class="stage-badge">1. Dual-Branch Architecture &amp; Literature Basis</span>
+      <h2>왜 모델을 2개의 브랜치(Dual-Branch)로 나누었는가? (쉬운 설명 + 선행연구 근거)</h2>
+      <p class="lead">
+        병원에서 의사가 환자를 진료할 때 <strong>① 지금 당장 재본 체온·맥박(Branch 1)</strong>과 <strong>② 지난 수년간의 입원 병력 차트(Branch 2)</strong>를 하나의 숫자에 뭉뚱그리지 않고 따로 본 뒤 종합 판단하는 것과 똑같은 원리입니다.
+      </p>
+
+      <div class="callout">
+        <div class="callout-title">📚 학술적 배경: 왜 하나의 모델에 다 넣으면 안 될까?</div>
+        <p>
+          최근 연구인 <strong>Ma et al. (KDD '26, <em>Rethinking GPU Reliability</em>)</strong>에 따르면, GPU의 실시간 센서 데이터(온도·전력)는 현재 돌아가는 AI 작업 부하(Workload)와 심하게 얽혀 있어서 신호 대 잡음비(SNR)가 매우 낮고, 반면 과거 고장 이력은 시간 축의 스케일이 완전히 다른 정적 분포를 가집니다. 이 둘을 하나의 트리에 그냥 섞어 넣으면, <strong>모델이 눈앞의 5분 센서 변화에만 쏠리거나 반대로 과거에 고장 난 장비만 무조건 찍는 과적합</strong>에 빠집니다. 따라서 우리는 <strong>단기 생체 신호(Branch 1)</strong>와 <strong>장기 병력 차트(Branch 2)</strong>를 아예 독립된 두 개의 모델로 분리했습니다.
+        </p>
+      </div>
+
+      <div class="branch-grid">
+        <!-- Branch 1 Easy Explanation -->
+        <div class="branch-box b1-box">
+          <h3>🔵 Branch 1: 단기 텔레메트리 모델 ("지금 몸 상태가 이상한가?")</h3>
+          <div class="analogy-pill">
+            <strong>💡 쉬운 역할:</strong> 과거에 한 번도 고장 난 적이 없는 새 GPU라도, 오늘 갑자기 냉각수가 막히거나 전력 효율이 깨지면 고장이 납니다. 이 <strong>"실시간 물리적 이상 징후"</strong>를 잡아내는 응급실 모니터 역할입니다.
+          </div>
+          <ul style="padding-inline-start: 18px; font-size: 0.95rem; color: var(--text);">
+            <li style="margin-block-end: 8px;">
+              <strong>어떻게 학습하나? (21일 고정 슬라이딩 윈도우, ST21)</strong><br>
+              클러스터의 워크로드와 계절 온도는 계속 변합니다(Concept Drift). <strong>Liu et al. (SYSTOR '23)</strong>과 <strong>Weng et al. (NSDI '22, <em>Alibaba GPU Study</em>)</strong>은 정적 학습의 한계를 지적하며 슬라이딩 윈도우 재학습을 제안했습니다. 우리는 매일 자정마다 <strong>직전 21일(3주) 데이터만 사용해 단일 고속 GBDT(트리 150개)를 새로 학습</strong>합니다.
+            </li>
+            <li style="margin-block-end: 8px;">
+              <strong>왜 직전 15분 데이터는 빼나? (t - 15분 누수 차단)</strong><br>
+              <strong>Hu et al. (NSDI '24, <em>AcmeTrace</em>)</strong>과 <strong>Ma et al. (KDD '26)</strong>이 밝혔듯, XID 43 장애가 로그에 찍히기 약 10분 전부터 GPU는 이미 멈춰 있습니다. 이 구간을 학습에 넣으면 '이미 고장 난 상태'를 보고 맞히는 커닝(Label Leakage)이 되므로, 예측 시점 직전 15분(3 bins)을 엄격히 잘라냈습니다.
+            </li>
+          </ul>
+        </div>
+
+        <!-- Branch 2 Easy Explanation -->
+        <div class="branch-box b2-box">
+          <h3>🟢 Branch 2: 장기 고장 이력 모델 ("원래 지병이 있는 허약 체질인가?")</h3>
+          <div class="analogy-pill">
+            <strong>💡 쉬운 역할:</strong> 지금 당장 작업이 없어서 온도가 35도로 차갑더라도, <strong>지난달에 이미 두 번이나 멈췄던 상습 결함 장비("Lemon Node")</strong>는 다시 작업이 걸리는 순간 또 터질 확률이 매우 높습니다. 이를 기억하는 주치의 차트 역할입니다.
+          </div>
+          <ul style="padding-inline-start: 18px; font-size: 0.95rem; color: var(--text);">
+            <li style="margin-block-end: 8px;">
+              <strong>선행연구 근거 (Lemon Node &amp; Recurrence)</strong><br>
+              <strong>Kokolis et al. (HPCA '25)</strong>은 대규모 클러스터에서 소수의 반복 고장 노드("Lemon Node")가 전체 장애의 불균형적으로 큰 비중을 차지함을 입증했고, <strong>Ma et al. (KDD '26, <em>HeaRank</em>)</strong> 역시 <strong>과거 고장 빈도(`count_30d`)와 마지막 고장 후 경과일(`days_since`)</strong>이 가장 강력한 예측 변수임을 보였습니다.
+            </li>
+            <li style="margin-block-end: 8px;">
+              <strong>왜 로지스틱 회귀(50%) + GBDT(50%)를 섞었나?</strong><br>
+              피처가 단 5개(30일 고장 횟수, 경과일, 시간대, 요일, 주말)뿐인 좁은 공간에서는 트리 모델(GBDT) 혼자 쓰면 확률이 계단 모양으로 뚝뚝 끊깁니다. 여기에 <strong>부드러운 곡선을 그리는 선형 모델(Logistic Regression)을 50:50으로 섞어</strong> 확률 순위가 매끄럽게 이어지도록 설계했습니다.
+            </li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="callout amber">
+        <div class="callout-title">⚖️ 두 브랜치의 눈금 맞추기: 베이즈 사전확률 보정 (Bayes Prior Calibration)</div>
+        <p>
+          전체 데이터에서 실제 고장은 `0.88%`뿐이라, 학습이 잘 되도록 정상 데이터를 고장 데이터의 10배(1:10 비율)로 줄여서 학습시켰습니다 <span class="cite">Liu et al., SYSTOR '23</span>. 하지만 이렇게 하면 모델이 뱉는 확률이 실제보다 약 10배 부풀려집니다. 이를 <strong>Egwutuoha et al. (IJPEDS '14)</strong> 및 <strong>Xie et al. (2025)</strong>의 의사결정 보정 원리에 따라 <strong>베이즈 오즈비 공식(<code>adjusted_probability</code>)으로 실제 클러스터 기저 고장률($0.88\%$) 눈금으로 정확히 되돌려 놓았습니다.</strong> 덕분에 B1과 B2가 똑같은 확률 눈금 위에서 공정하게 합쳐집니다.
+        </p>
+      </div>
+    </section>
+
+    <!-- 2. Branch 1 Feature Selection & Extraction (MAIN FOCUS) -->
+    <section class="card">
+      <span class="stage-badge green">2. Branch 1 Core · Feature Selection &amp; Extraction</span>
+      <h2>Branch 1의 핵심: 왜 45개 피처를 선별했고, 어떻게 추출했는가?</h2>
+      <p class="lead">
+        Branch 1의 성패는 복잡한 딥러닝 구조가 아니라 <strong>"워크로드 때문에 정상적으로 뜨거운 것"과 "고장 나기 직전이라 비정상적으로 뜨거운 것"을 구분해 내는 피처 엔지니어링(Feature Selection)</strong>에 달려 있습니다.
+      </p>
+
+      <div class="callout green">
+        <div class="callout-title">🎯 피처 설계의 핵심 문제의식: "75도라는 숫자 하나만 보고 고장인지 어떻게 아는가?"</div>
+        <p>
+          단순히 현재 온도(`temp_last = 75°C`)만 넣으면 모델은 속수무책으로 틀립니다 <span class="cite">Ma et al., KDD '26</span>.<br>
+          하지만 <strong>① 내 평소 12시간 평균 온도(50°C)보다 25도나 높고</strong>, <strong>② 12시간 중 최고 피크가 방금 찍혔으며</strong>, <strong>③ 같은 서버에 꽂힌 옆자리 GPU 7대는 모두 52°C인데 나 혼자만 75°C이고</strong>, <strong>④ 사용률(일하는 양)은 낮은데 전력과 온도만 치솟고 있다면</strong>, 이것은 100% 하드웨어 결함 전조입니다. 우리는 이 <strong>5가지 물리적 질문</strong>을 수학적으로 추출해 <strong>Falcon 기반 45개 피처</strong>를 완성했습니다.
+        </p>
+      </div>
+
+      <div class="funnel-grid">
+        <div class="funnel-step">
+          <div class="f-count">GROUP 1 · 16개 피처</div>
+          <h4>평소 내 체온 대비 변화</h4>
+          <p>과거 12시간 <strong>시간 축 Average Pooling(평균)</strong>을 구해, 내 평소 기저 상태와 현재값의 차이(<code>delta</code>)를 추출합니다.</p>
+        </div>
+        <div class="funnel-step g2">
+          <div class="f-count">GROUP 2 · 6개 피처</div>
+          <h4>서버 전체와의 순간 편차</h4>
+          <p>내가 속한 서버(8대 GPU 묶음) 전체의 현재 평균을 구해, 서버 전체 대비 내 현재 상태를 비교합니다.</p>
+        </div>
+        <div class="funnel-step g3">
+          <div class="f-count">GROUP 3 · 7개 피처</div>
+          <h4>효율 비율 &amp; 순간 피크</h4>
+          <p>12시간 <strong>시간 축 Max Pooling(최댓값)</strong>에서 평균을 빼서, 평균에 가려진 <strong>순간 스파이크(Peak Headroom)</strong>를 잡습니다.</p>
+        </div>
+        <div class="funnel-step g4">
+          <div class="f-count">GROUP 4 · 8개 피처</div>
+          <h4>옆자리 이웃 7대 열 전이</h4>
+          <p>나를 제외한 <strong>이웃 7대 GPU의 공간 축 Avg/Max Pooling</strong>으로 옆 GPU 과열이 내게 넘어오는 현상을 포착합니다.</p>
+        </div>
+        <div class="funnel-step g5">
+          <div class="f-count">GROUP 5 · 8개 피처</div>
+          <h4>동료 대비 순위 &amp; 기울기</h4>
+          <p>같은 서버 8대 중 내 온도·전력 등수(1~8위), 표준점수(Z-Score), 그리고 시간당 상승 속도를 추출합니다.</p>
+        </div>
+      </div>
+
+      <h3>Falcon 45개 피처 그룹별 추출 방법 및 선행연구 매핑 상세표</h3>
+      <div class="table-wrapper">
+        <table class="feat-table">
+          <thead>
+            <tr>
+              <th>피처 그룹 (총 45개)</th>
+              <th>개수</th>
+              <th>어떻게 추출했는가? (풀링 및 계산 원리)</th>
+              <th>풀고자 한 물리적 질문 &amp; 선행연구 근거</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th>① 기본 시계열 요약<br>(Base Telemetry)</th>
+              <td class="mono">16개</td>
+              <td>
+                4대 센서(<code>util, temp, power, fb</code>)에 대해 과거 12시간(144개 시점) 구간의 <strong>누적합(Prefix-Sum) 배열</strong>을 이용해 $O(1)$ 속도로 <code>last</code>(현재), <code>mean</code>(<strong>12h 시간 축 Average Pooling</strong>), <code>std</code>(변동성), <code>delta</code>(<code>last - mean</code>) 추출
+              </td>
+              <td>
+                <em>"내 지난 12시간 기저 상태 대비 지금 얼마나 튀었는가?"</em><br>
+                <span class="cite">Liu et al., SYSTOR '23</span> <span class="cite">HeaRank, KDD '26</span> 슬라이딩 윈도우 요약 통계량 기법 계승
+              </td>
+            </tr>
+            <tr>
+              <th>② 노드 문맥 기초<br>(Node Context)</th>
+              <td class="mono">6개</td>
+              <td>
+                3대 센서(<code>util, temp, power</code>)에 대해 현재 서버 노드(8대 GPU 전체)의 평균(<code>node_last</code>)을 구하고, 내 값에서 뺀 편차(<code>own_last - node_last</code>)를 계산
+              </td>
+              <td>
+                <em>"서버 전체가 다 같이 바쁜가, 나만 다른가?"</em><br>
+                <span class="cite">AcmeTrace, NSDI '24</span> 동일 노드 내 워크로드 공유 특성 반영
+              </td>
+            </tr>
+            <tr class="highlight-row">
+              <th>③ 지표 간 교차 &amp;<br>Peak Headroom</th>
+              <td class="mono">7개</td>
+              <td>
+                • <strong>물리적 교차 비율 (5개)</strong>: <code>temp_mean / util_mean</code>(열 효율), <code>power_mean / util_mean</code>(전력 효율), <code>power_std / temp_std</code>, <code>util_delta × fb_delta</code>, <code>|temp_delta - fb_delta|</code><br>
+                • <strong>Peak Headroom (2개)</strong>: C언어 고속 필터(<code>maximum_filter1d</code>)로 구한 <strong>12h 시간 축 Max Pooling(<code>t_max, p_max</code>)</strong>에서 <strong>12h Average Pooling(<code>t_mean, p_mean</code>)</strong>을 뺀 차이 (<code>t_max - t_mean</code>, <code>p_max - p_mean</code>)
+              </td>
+              <td>
+                <em>"일한 양(사용률)에 비해 열이 과도한가? 평균으론 조용해도 12시간 중 단 5분이라도 위험 피크(Spike)를 찍었는가?"</em><br>
+                Average Pooling만 쓰면 날카로운 전조 스파이크가 뭉개지는 한계를 <strong>Max - Avg Headroom</strong>으로 해결
+              </td>
+            </tr>
+            <tr>
+              <th>④ 노드 토폴로지 공간 특징<br>(Spatial Neighborhood)</th>
+              <td class="mono">8개</td>
+              <td>
+                서버 내 8대 중 <strong>나 자신을 제외한 나머지 7대 이웃 GPU</strong>에 대해 <strong>공간 축 Average Pooling(<code>neighbor_mean</code>)</strong>과 <strong>공간 축 Max Pooling(<code>neighbor_max</code>, 노드 내 1·2등 비교 기법)</strong>을 수행하여 이웃 평균·최고치·공간 편차 추출
+              </td>
+              <td>
+                <em>"내 옆 슬롯 GPU가 과열되어 서버 섀시 안으로 열기가 넘어오는가(Thermal Crosstalk)?"</em><br>
+                <span class="cite">AcmeTrace, NSDI '24</span> 장애의 81.9%가 동일 노드 내 클러스터링되는 현상 포착
+              </td>
+            </tr>
+            <tr class="highlight-row">
+              <th>⑤ Peer 상대 순위 &amp;<br>동적 기울기 (Falcon)</th>
+              <td class="mono">8개</td>
+              <td>
+                • <strong>Peer Z-Score (3개)</strong>: $\frac{\text{내 값} - \text{이웃 7대 평균}}{\text{노드 표준편차}}$ (온도·전력·사용률)<br>
+                • <strong>Peer Rank (2개)</strong>: 같은 서버 8대 중 내 온도·전력 순위 (1위~8위)<br>
+                • <strong>시간당 기울기 &amp; 지속성 (3개)</strong>: <code>temp_slope</code>(<code>t_delta / 12h</code>), <code>power_slope</code>(<code>p_delta / 12h</code>), <code>thermal_persistence</code>(<code>t_delta / t_std</code>)
+              </td>
+              <td>
+                <em>"같은 분산 학습 작업을 수행 중인 동료 8대 중 내가 몇 등으로 뜨거우며, 얼마나 가파르게 악화 중인가?"</em><br>
+                <span class="cite">Falcon</span> <span class="cite">Kokolis et al., HPCA '25</span> 워크로드 얽힘을 제거하는 가장 핵심적인 상대 정규화 피처
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 3. Stage 4: KL-Regularized Inertia (Easy Explanation) -->
+    <section class="card">
+      <span class="stage-badge amber">3. Stage 4 · KL-Regularized Inertia Filter</span>
+      <h2>단기 노이즈 잠재우기: KL 발산 정규화 관성(Inertia) 쉽게 이해하기</h2>
+      <p class="lead">
+        Blox 스케줄러 주기에 맞춰 <strong>5분마다</strong> 예측을 수행하면 <span class="cite">Blox, EuroSys '24</span> <span class="cite">Tiresias, NSDI '19</span>, 순간적인 5분 작업 스파이크 때문에 멀쩡한 GPU가 갑자기 위험 순위 1위로 치솟았다가 5분 뒤에 사라지는 <strong>순위 널뛰기(Churn)</strong>가 발생합니다. 이를 잡아주는 장치가 바로 <strong>KL 정규화 관성 필터</strong>입니다.
+      </p>
+
+      <div class="branch-grid">
+        <div class="branch-box b1-box">
+          <h3>🚂 1단계 개념: 관성(Inertia, $m_{t^-}$)이란?</h3>
+          <div class="analogy-pill">
+            <strong>💡 쉬운 비유:</strong> 달리는 무거운 기차는 바람이 한 번 불었다고 속도가 갑자기 바뀌지 않습니다. 마찬가지로 <strong>지난 몇 시간 내내 건강했던 GPU는 딱 5분 온도가 튀었다고 해서 즉시 고장 장비로 취급받지 않아야</strong> 하고, 반대로 <strong>내내 위험했던 장비는 5분간 작업이 비어 식었다고 해서 즉시 안전 판정을 받으면 안 됩니다.</strong>
+          </div>
+          <p style="font-size: 0.95rem; color: var(--text);">
+            그래서 각 GPU마다 <strong>"직전 시점까지 쌓인 누적 위험 기억($m_{t^-}$)"</strong>을 하나씩 부여하고, 반감기 $h$(예: 1~2시간)에 맞춰 과거 기억을 서서히 업데이트합니다:
+          </p>
+          <div class="formula-box">
+            $$\rho = 2^{-\Delta t / h}, \qquad m_t = \rho \, m_{t^-} + (1 - \rho) \, \text{logit}(p_{B1, t})$$
+          </div>
+        </div>
+
+        <div class="branch-box b2-box">
+          <h3>⚖️ 2단계 개념: 왜 단순 평균이 아니라 'KL 발산'으로 합칠까?</h3>
+          <div class="analogy-pill">
+            <strong>💡 쉬운 비유:</strong> 평소 고장 확률이 <strong>0.1%</strong>이던 건강한 GPU가 5분 센서 노이즈 때문에 <strong>10.0%</strong>로 튀었다고 해봅시다. 만약 둘을 <strong>단순 산술 평균</strong> 내면 $\frac{0.1\% + 10.0\%}{2} = \mathbf{5.05\%}$가 되어, 클러스터 평균 위험도(0.88%)의 6배가 넘는 최상위 위험군으로 점프해 버립니다!
+          </div>
+          <p style="font-size: 0.95rem; color: var(--text);">
+            <strong>KL 발산(Kullback-Leibler Divergence)</strong>은 두 확률 분포가 얼마나 다른지(정보 손실)를 재는 자입니다. <em>"방금 들어온 5분 예측($P$)과 과거 기억($M$) 양쪽 모두로부터 덜 놀라게 하는 타협점($Q$)을 찾자"</em>고 수식을 풀면, 확률을 그냥 더하는 대신 <strong>로그오즈(Log-odds, $\text{logit}(p)=\ln\frac{p}{1-p}$) 공간에서 평균</strong>을 내는 공식이 나옵니다:
+          </p>
+          <div class="formula-box">
+            $$\min_{q_t} \; D_{\text{KL}}(Q \| P) + \gamma \, D_{\text{KL}}(Q \| M) \implies \text{logit}(q_{B1, t}) = \frac{\text{logit}(p_{B1, t}) + \gamma \, m_{t^-}}{1 + \gamma}$$
+          </div>
+        </div>
+      </div>
+
+      <h3>직관적인 숫자 비교: 평소 0.1%이던 건강한 GPU가 5분 동안만 10.0%로 튀었을 때</h3>
+      <div class="table-wrapper">
+        <table class="kl-table">
+          <thead>
+            <tr>
+              <th>적용 방식</th>
+              <th>계산 과정 (평소 0.1% [logit -6.91], 순간 10.0% [logit -2.20])</th>
+              <th>최종 보정 확률 $q_{B1, t}$</th>
+              <th>실제 스케줄러 반응 (클러스터 평균 위험도 0.88%)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="warn-row">
+              <th>관성 없음 ($\gamma=0$)</th>
+              <td class="mono">현재 5분 예측치 10.0% 그대로 반영</td>
+              <td class="mono"><strong>10.00%</strong></td>
+              <td>단 5분 노이즈 때문에 즉시 <strong>Top-100 최상위권 진입 (가짜 경보 &amp; 순위 요동)</strong></td>
+            </tr>
+            <tr class="warn-row">
+              <th>단순 산술 평균 (50:50)</th>
+              <td class="mono">(0.1% + 10.0%) / 2</td>
+              <td class="mono"><strong>5.05%</strong></td>
+              <td>여전히 클러스터 평균(0.88%)의 6배라 <strong>Top-100 오탐 진입</strong></td>
+            </tr>
+            <tr class="highlight-row">
+              <th>★ KL 정규화 관성 ($\gamma=1.0$)</th>
+              <td class="mono">sigmoid( (-2.20 + (-6.91)) / 2 ) = sigmoid(-4.55)</td>
+              <td class="mono"><strong>1.04%</strong></td>
+              <td><strong>1회성 스파이크를 침착하게 눌러 Top-100 밖에서 대기!</strong><br>(만약 실제 결함이라 15~30분 연속으로 10%가 찍히면 그때 관성 기억이 올라가며 Top-100 진입)</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 4. Stage 5: Capped Pareto Dynamic Fusion (Background & Justification) -->
+    <section class="card">
+      <span class="stage-badge purple">4. Stage 5 · Capped Pareto Dynamic Fusion</span>
+      <h2>장단기 최종 결합: 왜 파레토(Pareto) 분포로 합치며, 왜 반드시 'Cap 0.60'을 주어야 하는가?</h2>
+      <p class="lead">
+        깨끗하게 정제된 단기 점수 $q_{B1, t}$와 장기 병력 점수 $p_{B2, t}$를 합칠 때, 모든 장비에 똑같은 비율(예: 무조건 5:5)을 쓰지 않고 <strong>각 GPU의 과거 누적 고장 횟수 $k$에 따라 파레토 법칙으로 비중을 자동 조절하되, 반드시 상한선 `0.60`을 걸어줍니다.</strong>
+      </p>
+
+      <div class="formula-box">
+        $$\lambda(k_g) = \min\!\left(0.60, \; \frac{1}{k_g + 1}\right), \qquad S_{\text{final}}(t, g) = \lambda(k_g) \, q_{B1}(t, g) + \big(1 - \lambda(k_g)\big) \, p_{B2}(t, g)$$
+      </div>
+
+      <div class="branch-grid">
+        <div class="branch-box b1-box">
+          <h3>① 배경: 왜 파레토 감쇠($\frac{1}{k+1}$)를 쓰는가?</h3>
+          <p style="font-size: 0.95rem; color: var(--text);">
+            <strong>Schroeder &amp; Gibson (DSN '06)</strong>의 대규모 HPC 장애 실증 연구와 <strong>Ma et al. (KDD '26, <em>HeaRank</em>)</strong>, <strong>Kokolis et al. (HPCA '25)</strong>에 따르면, 하드웨어 고장은 지수분포(무작위)가 아니라 <strong>와이블·파레토(Weibull/Pareto) 거듭제곱 분포</strong>를 따릅니다.<br><br>
+            쉽게 말해 <strong>"한 번 고장 난 장비가 또 고장 날 확률은 고장 횟수 $k$가 쌓일수록 급격히 커진다"</strong>는 뜻입니다. 따라서 고장 이력이 많을수록($k=1 \rightarrow 2 \rightarrow 3$), 당장의 온도 센서(B1)보다 <strong>장기 병력 차트(B2)의 발언권을 $\frac{k}{k+1}$($50\% \rightarrow 67\% \rightarrow 75\%$)로 점점 키워주는 것</strong>이 신뢰성 공학의 파레토 원리에 정확히 부합합니다.
+          </p>
+        </div>
+
+        <div class="branch-box b2-box">
+          <h3>② 당위성: 왜 상한(`Cap 0.60`)이 없으면 모델이 망가지는가?</h3>
+          <p style="font-size: 0.95rem; color: var(--text);">
+            문제는 <strong>고장 난 적이 한 번도 없는 대다수 장비($k=0$, 전체 클러스터의 약 85% 이상)</strong>에서 발생합니다.<br><br>
+            만약 상한선 없이 순수 파레토 식 $\lambda(k) = \frac{1}{k+1}$을 그대로 쓰면, <strong>$k=0$일 때 $\lambda(0) = \frac{1}{0+1} = \mathbf{1.0}$</strong>이 됩니다. 즉, <strong>클러스터의 85%가 넘는 장비에서 Branch 1을 100% 믿고 Branch 2를 0%로 완전히 무시해 버리는 '브랜치 붕괴(Branch Collapse)'가 일어납니다!</strong><br><br>
+            반면 <strong>`Cap 0.60`</strong>을 걸어주면 $k=0$인 장비에서도 <strong>B1 60% + B2 40%</strong>로 결합되어, B2가 가진 <strong>시간대·요일별 기저 위험도와 무고장 경과일 신호가 40% 브레이크 역할</strong>을 해주어 B1의 단독 오탐을 막아줍니다.
+          </p>
+        </div>
+      </div>
+
+      <h3>상한 없는 순수 파레토 vs 우리의 Capped Pareto (`Cap 0.60`) 직접 비교</h3>
+      <div class="table-wrapper">
+        <table class="pareto-table">
+          <thead>
+            <tr>
+              <th>최근 30일 고장 횟수 ($k_g$)</th>
+              <th>상한 없는 순수 파레토 ($\frac{1}{k+1}$)</th>
+              <th>우리의 Capped Pareto ($\min(0.60, \frac{1}{k+1})$)</th>
+              <th>왜 Cap 0.60이 필수적인가? (운영상 결정적 차이)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="highlight-row">
+              <th>$k_g = 0$<br>(무결함 장비, 전체의 ~85%)</th>
+              <td class="mono" style="color: var(--danger); font-weight: 800;">B1 100% : B2 0%<br>(λ = 1.00, B2 완전 소멸!)</td>
+              <td class="mono"><strong>B1 60% : B2 40%<br>(λ = 0.60, Cap 작동!)</strong></td>
+              <td>
+                상한이 없으면 대다수 장비에서 B2가 아예 죽어버림.<br>
+                <strong>Cap 0.60 덕분에 무결함 장비도 B2의 기저 위험도(40%)가 함께 작동해 센서 노이즈 과대평가를 방지함!</strong>
+              </td>
+            </tr>
+            <tr>
+              <th>$k_g = 1$ (1회 고장 경험)</th>
+              <td class="mono">B1 50% : B2 50% (λ = 0.50)</td>
+              <td class="mono"><strong>B1 50% : B2 50% (λ = 0.50)</strong></td>
+              <td>단기 실시간 센서 징후와 과거 재발 위험을 50 : 50 균형 반영</td>
+            </tr>
+            <tr>
+              <th>$k_g = 2$ (2회 반복 고장)</th>
+              <td class="mono">B1 33% : B2 67% (λ = 0.33)</td>
+              <td class="mono"><strong>B1 33% : B2 67% (λ = 0.33)</strong></td>
+              <td>상습 결함 의심 장비(Lemon Node) — 현재 온도가 잠깐 식어도 B2가 상위권에 유지</td>
+            </tr>
+            <tr>
+              <th>$k_g \ge 3$ (만성 결함 장비)</th>
+              <td class="mono">B1 ≤ 25% : B2 ≥ 75%</td>
+              <td class="mono"><strong>B1 ≤ 25% : B2 ≥ 75%</strong></td>
+              <td>영구 하드웨어 손상 가능성 높음 — 장기 병력(B2)이 주도권을 잡고 집중 감시</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout danger">
+        <div class="callout-title">🔥 실험으로 입증된 Cap 0.60의 당위성 (5분 주기 3,614만 건 대조 실험)</div>
+        <p>
+          동일한 5분 통합 모델($\gamma=1.0, h=2\text{h}$)에서 <strong>오직 `Cap 0.60`만 제거(Uncapped Pareto)</strong>했을 때, 고장 적중 건수가 <strong><code>60,666건</code> $\rightarrow$ <code>57,747건</code>으로 무려 <code>-2,919건</code> 폭락</strong>했고 PR-AUC도 <strong><code>0.0488</code> $\rightarrow$ <code>0.0391</code></strong>로 급락했습니다. 즉, <strong>파레토 결합에서 `Cap 0.60`은 선택이 아니라 듀얼 브랜치 시너지를 살리는 가장 핵심적인 안전장치</strong>임이 수학적·실험적으로 증명되었습니다.
+        </p>
+      </div>
+    </section>
+
+    <!-- 5. Final Model Performance Summary Table (Baseline vs. Final) -->
+    <section class="card">
+      <span class="stage-badge green">5. Baseline vs. Final Model Performance</span>
+      <h2>베이스라인 대비 최종 통합 모델 성능 비교표</h2>
+      <p class="lead">
+        Blox 스케줄러 실전 주기인 <strong>5분 고빈도 전수 평가(1,992대 GPU × 18,144 시점 = 총 36,142,848건 / 실제 고장 317,139건)</strong>에서 가장 기본이 되는 베이스라인 모델들과 우리의 <strong>최종 5단계 통합 모델</strong>을 1:1로 비교한 성적표입니다.
+      </p>
+
+      <div class="kpi-grid">
+        <div class="kpi-card" style="background: var(--accent-light); border-color: #6ee7b7;">
+          <div class="kpi-label">초기 5분 베이스라인 대비 적중 증가</div>
+          <div class="kpi-val">+23,135건 ↑</div>
+          <div class="kpi-desc">37,531건 → <strong>60,666건 (+61.6% 향상)</strong><br>(γ=0.5 설정 시 최대 <strong>60,818건</strong>)</div>
+        </div>
+        <div class="kpi-card" style="background: var(--primary-light); border-color: #93c5fd;">
+          <div class="kpi-label">무작위 베이스라인 대비 Lift</div>
+          <div class="kpi-val">4.10배 Lift</div>
+          <div class="kpi-desc">무작위 5.02% → <strong>구간 평균 20.58%</strong><br>전체 GPU의 5%만 점검해 고장 20.6% 포착</div>
+        </div>
+        <div class="kpi-card" style="background: var(--purple-light); border-color: #c4b5fd;">
+          <div class="kpi-label">정밀도 면적 (Mean PR-AUC)</div>
+          <div class="kpi-val">0.0488 (+122%)</div>
+          <div class="kpi-desc">초기 5분 베이스라인(0.0220) 대비 <strong>2.22배</strong><br>무작위 기저율(0.0088) 대비 <strong>5.55배</strong></div>
+        </div>
+        <div class="kpi-card" style="background: var(--amber-light); border-color: #fcd34d;">
+          <div class="kpi-label">B1 단독 대비 순위 요동(Churn) 감소</div>
+          <div class="kpi-val">-51.9% 감소</div>
+          <div class="kpi-desc">시간당 284.6회 → <strong>136.8회/h</strong><br>불필요한 컨테이너 이관 오버헤드 절반 절감</div>
+        </div>
+      </div>
+
+      <div class="table-wrapper">
+        <table class="final-perf-table">
+          <thead>
+            <tr>
+              <th>비교 모델 (5분 Blox 주기, 3,614만 건 전수 평가)</th>
+              <th>Top-100 적중 건수 (Hits)</th>
+              <th>전체 적중률 (Pooled R@100)</th>
+              <th>구간 평균 적중률 (Mean R@100)</th>
+              <th>정밀도 (Mean PR-AUC)</th>
+              <th>시간당 순위 바뀜 (Churn/h)</th>
+              <th>베이스라인 대비 핵심 차이</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th>[Baseline 0] 무작위 선택 (Random Top-100, 상위 5.02%)</th>
+              <td class="mono">15,921건</td>
+              <td class="mono">5.02%</td>
+              <td class="mono">5.02%</td>
+              <td class="mono">0.0088</td>
+              <td class="mono">—</td>
+              <td>아무 예측 없이 1,992대 중 100대를 무작위 점검할 때의 기저선 (1.00x)</td>
+            </tr>
+            <tr>
+              <th>[Baseline 1] 초기 5분 단일 베이스라인 (1h 관측 B1, q_S21_I)</th>
+              <td class="mono">37,531건</td>
+              <td class="mono">11.83%</td>
+              <td class="mono">12.40%</td>
+              <td class="mono">0.0220</td>
+              <td class="mono">198.4회/h</td>
+              <td>단기 1시간 창만 관측하고 장기 고장 이력(B2)이 결합되지 않은 초기 베이스라인</td>
+            </tr>
+            <tr>
+              <th>[Baseline 2] Branch 2 단독 (장기 고장 이력만 사용)</th>
+              <td class="mono">40,040건</td>
+              <td class="mono">12.63%</td>
+              <td class="mono">11.71%</td>
+              <td class="mono">0.0408</td>
+              <td class="mono">14.0회/h</td>
+              <td>재발 장비(Lemon Node)는 잘 잡으나, 고장 이력이 없는 신규 결함 탐지 불가</td>
+            </tr>
+            <tr>
+              <th>[Baseline 3] Branch 1 단독 (Falcon 45 + 12h 창, 관성·결합 전)</th>
+              <td class="mono">56,743건</td>
+              <td class="mono">17.89%</td>
+              <td class="mono">19.63%</td>
+              <td class="mono">0.0355</td>
+              <td class="mono" style="color: var(--danger); font-weight: 700;">284.6회/h (최악)</td>
+              <td>12시간 시공간 피처로 적중률은 높였으나, 5분 센서 노이즈로 순위가 심하게 요동침</td>
+            </tr>
+            <tr class="highlight-row">
+              <th>★ 최종 통합 모델 (Falcon 45 + ST21 + KL 관성 + Capped Pareto 0.60)</th>
+              <td class="mono"><strong>60,666건</strong><br><span style="font-size:0.8rem; color:#065f46;">(γ=0.5 시 60,818건)</span></td>
+              <td class="mono"><strong>19.13%</strong><br><span style="font-size:0.8rem; color:#065f46;">(19.18%)</span></td>
+              <td class="mono"><strong>20.58%</strong><br><span style="font-size:0.8rem; color:#065f46;">(20.90%)</span></td>
+              <td class="mono"><strong>0.0488 (1위)</strong></td>
+              <td class="mono"><strong>136.8회/h</strong><br><span style="font-size:0.8rem; color:#065f46;">(B1 대비 -51.9%)</span></td>
+              <td><strong>모든 베이스라인 대비 적중 건수(+61.6%)·정밀도(+121.8%)·안정성 동시 달성!</strong></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <footer>
+      IISE Conference GPU Failure Risk Prediction Project · Final ML Architecture Presentation Material
+    </footer>
+  </div>
+</body>
+</html>

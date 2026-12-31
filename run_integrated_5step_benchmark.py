@@ -22,6 +22,8 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 from scipy.ndimage import maximum_filter1d, minimum_filter1d
 from scipy.special import expit, logit
 from sklearn.ensemble import HistGradientBoostingClassifier
@@ -363,97 +365,124 @@ def main() -> None:
     rolling_origins = np.arange(warmup_bins, engine.num_bins - cadence_bins, cadence_bins)
     n_origins = min(len(rolling_origins), len(metrics_df))
 
-    # Pre-warm rolling cache for L_obs in {1, 6, 24}
-    for lo in sorted(metrics_df["selected_L_obs_hours"].unique()):
-        store.get_rolling(int(lo))
+    out_dir = PROJECT_ROOT / "outputs" / "unified_adst"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    raw_cache_path = out_dir / "integrated_5step_adst_falcon45_raw_grids_5m.npz"
 
     total_5m_bins = n_origins * cadence_bins
-    all_p1_5m = np.zeros((total_5m_bins, engine.num_gpus), dtype=np.float32)
-    all_p2_5m = np.zeros((total_5m_bins, engine.num_gpus), dtype=np.float32)
-    all_k_5m = np.zeros((total_5m_bins, engine.num_gpus), dtype=np.float32)
-    all_gt_5m = np.zeros((total_5m_bins, engine.num_gpus), dtype=bool)
-    all_bins_5m = np.zeros(total_5m_bins, dtype=np.int32)
-    all_lobs_5m = np.zeros(total_5m_bins, dtype=np.int64)
+    if raw_cache_path.exists() and "--retrain" not in sys.argv:
+        print(f"\n[Loading Cached 5-Min Raw Grids (ADST + Falcon45)] {raw_cache_path}...", flush=True)
+        with np.load(raw_cache_path) as data:
+            all_p1_5m = data["all_p1_5m"]
+            all_p2_5m = data["all_p2_5m"]
+            all_k_5m = data["all_k_5m"]
+            all_gt_5m = data["all_gt_5m"]
+            all_bins_5m = data["all_bins_5m"]
+            all_ltrain_5m = data["all_ltrain_5m"]
+            all_lobs_5m = data["all_lobs_5m"]
+    else:
+        # Pre-warm rolling cache for L_obs in {1, 6, 24}
+        for lo in sorted(metrics_df["selected_L_obs_hours"].unique()):
+            store.get_rolling(int(lo))
 
-    rng = np.random.default_rng(42)
-    t0_all = time.time()
-    print(f"\n[Starting 5-Step Integrated Evaluation] {n_origins} Origins | 1,992 GPUs | 5-min ({total_5m_bins:,} steps = {total_5m_bins * engine.num_gpus:,} rows) & 30-min...", flush=True)
+        all_p1_5m = np.zeros((total_5m_bins, engine.num_gpus), dtype=np.float32)
+        all_p2_5m = np.zeros((total_5m_bins, engine.num_gpus), dtype=np.float32)
+        all_k_5m = np.zeros((total_5m_bins, engine.num_gpus), dtype=np.float32)
+        all_gt_5m = np.zeros((total_5m_bins, engine.num_gpus), dtype=bool)
+        all_bins_5m = np.zeros(total_5m_bins, dtype=np.int32)
+        all_ltrain_5m = np.zeros(total_5m_bins, dtype=np.int64)
+        all_lobs_5m = np.zeros(total_5m_bins, dtype=np.int64)
 
-    for origin_idx in range(n_origins):
-        origin_bin = int(rolling_origins[origin_idx])
-        # Step 1 & 2: ST21 (21-day training window) + L_obs in {6h, 24h}
-        l_train_days = 21
-        best_l_obs = max(6, int(metrics_df["selected_L_obs_hours"].iloc[origin_idx]))
-        test_cycle_end = origin_bin + cadence_bins
+        rng = np.random.default_rng(42)
+        t0_all = time.time()
+        print(f"\n[Starting 5-Step Integrated Evaluation (Falcon45 + 2D-ADST + KL-Inertia + Capped Pareto)] {n_origins} Origins | 1,992 GPUs | 5-min ({total_5m_bins:,} steps = {total_5m_bins * engine.num_gpus:,} rows) & 30-min...", flush=True)
 
-        final_tr_start = max(0, origin_bin - int(l_train_days * 24 * 60 / runner.base.STEP_MINUTES))
-        final_tr_bins, final_tr_gpus, final_tr_labels = pipeline.sample_indices(final_tr_start, origin_bin, rng)
+        for origin_idx in range(n_origins):
+            origin_bin = int(rolling_origins[origin_idx])
+            # Step 1 & 2: 2D ADST Dynamic Windows: L_train in {7d, 14d, 21d} & L_obs in {1h, 6h, 24h}
+            l_train_days = int(metrics_df["selected_L_train_days"].iloc[origin_idx])
+            best_l_obs = int(metrics_df["selected_L_obs_hours"].iloc[origin_idx])
+            test_cycle_end = origin_bin + cadence_bins
 
-        b1_tr = store.extract_b1(final_tr_bins, final_tr_gpus, best_l_obs)
-        b2_tr = store.extract_b2(final_tr_bins, final_tr_gpus)
+            final_tr_start = max(0, origin_bin - int(l_train_days * 24 * 60 / runner.base.STEP_MINUTES))
+            final_tr_bins, final_tr_gpus, final_tr_labels = pipeline.sample_indices(final_tr_start, origin_bin, rng)
 
-        b1_model = HistGradientBoostingClassifier(
-            loss="log_loss", learning_rate=0.06, max_iter=150, max_leaf_nodes=31,
-            min_samples_leaf=40, l2_regularization=1.5, class_weight="balanced", random_state=42,
+            b1_tr = store.extract_b1(final_tr_bins, final_tr_gpus, best_l_obs)
+            b2_tr = store.extract_b2(final_tr_bins, final_tr_gpus)
+
+            b1_model = HistGradientBoostingClassifier(
+                loss="log_loss", learning_rate=0.06, max_iter=150, max_leaf_nodes=31,
+                min_samples_leaf=40, l2_regularization=1.5, class_weight="balanced", random_state=42,
+            )
+            b1_model.fit(b1_tr, final_tr_labels)
+
+            b2_lr = make_pipeline(StandardScaler(), LogisticRegression(max_iter=250, class_weight="balanced", random_state=42))
+            b2_lr.fit(b2_tr, final_tr_labels)
+            b2_gbdt = HistGradientBoostingClassifier(
+                max_iter=120, max_leaf_nodes=31, l2_regularization=1.0, class_weight="balanced", random_state=42,
+            )
+            b2_gbdt.fit(b2_tr, final_tr_labels)
+
+            true_tr_pos = int(gt_matrix[final_tr_start:origin_bin].sum())
+            true_tr_tot = (origin_bin - final_tr_start) * engine.num_gpus
+            true_prior = true_tr_pos / max(true_tr_tot, 1)
+            sample_prior = int(final_tr_labels.sum()) / max(len(final_tr_labels), 1)
+
+            # Full 5-minute test grid for this 24h cycle (288 steps x 1,992 GPUs = 573,696 rows)
+            test_bins_5m = np.arange(origin_bin, test_cycle_end, 1, dtype=np.int32)
+            cur_bins = np.repeat(test_bins_5m, engine.num_gpus)
+            all_g = np.tile(np.arange(engine.num_gpus, dtype=np.int32), len(test_bins_5m))
+
+            b1_te = store.extract_b1(cur_bins, all_g, best_l_obs)
+            b2_te = store.extract_b2(cur_bins, all_g)
+
+            p1 = runner.base.adjusted_probability(
+                b1_model.predict_proba(b1_te)[:, 1], true_prior, sample_prior
+            ).reshape(cadence_bins, engine.num_gpus)
+            p2 = runner.base.adjusted_probability(
+                0.5 * b2_lr.predict_proba(b2_te)[:, 1] + 0.5 * b2_gbdt.predict_proba(b2_te)[:, 1],
+                true_prior, sample_prior,
+            ).reshape(cadence_bins, engine.num_gpus)
+
+            # Per-GPU 30-day XID count at origin
+            origin_ns = int(engine.bin_start_ns[origin_bin])
+            cutoff_ns = origin_ns - runner.base.BUFFER_MASK_BINS * runner.base.STEP_NS
+            start_ns = cutoff_ns - 30 * runner.base.DAY_NS
+            xid_counts = np.zeros(engine.num_gpus, dtype=np.float32)
+            for gpu in range(engine.num_gpus):
+                events = history_map.get(gpu)
+                if events is not None and len(events) > 0:
+                    right = int(np.searchsorted(events, cutoff_ns, side="left"))
+                    left = int(np.searchsorted(events, start_ns, side="left"))
+                    xid_counts[gpu] = max(0, right - left)
+
+            s0 = origin_idx * cadence_bins
+            s1 = (origin_idx + 1) * cadence_bins
+            all_p1_5m[s0:s1] = p1
+            all_p2_5m[s0:s1] = p2
+            all_k_5m[s0:s1] = xid_counts[None, :]
+            all_gt_5m[s0:s1] = gt_matrix[test_bins_5m]
+            all_bins_5m[s0:s1] = test_bins_5m
+            all_ltrain_5m[s0:s1] = l_train_days
+            all_lobs_5m[s0:s1] = best_l_obs
+
+            if (origin_idx + 1) % 10 == 0 or origin_idx == n_origins - 1:
+                print(f"  [{origin_idx + 1:2d}/{n_origins}] Origins inferred ({(origin_idx + 1) * cadence_bins * engine.num_gpus:,} 5-min rows) in {time.time() - t0_all:.1f}s", flush=True)
+
+        np.savez_compressed(
+            raw_cache_path,
+            all_p1_5m=all_p1_5m,
+            all_p2_5m=all_p2_5m,
+            all_k_5m=all_k_5m,
+            all_gt_5m=all_gt_5m,
+            all_bins_5m=all_bins_5m,
+            all_ltrain_5m=all_ltrain_5m,
+            all_lobs_5m=all_lobs_5m,
         )
-        b1_model.fit(b1_tr, final_tr_labels)
-
-        b2_lr = make_pipeline(StandardScaler(), LogisticRegression(max_iter=250, class_weight="balanced", random_state=42))
-        b2_lr.fit(b2_tr, final_tr_labels)
-        b2_gbdt = HistGradientBoostingClassifier(
-            max_iter=120, max_leaf_nodes=31, l2_regularization=1.0, class_weight="balanced", random_state=42,
-        )
-        b2_gbdt.fit(b2_tr, final_tr_labels)
-
-        true_tr_pos = int(gt_matrix[final_tr_start:origin_bin].sum())
-        true_tr_tot = (origin_bin - final_tr_start) * engine.num_gpus
-        true_prior = true_tr_pos / max(true_tr_tot, 1)
-        sample_prior = int(final_tr_labels.sum()) / max(len(final_tr_labels), 1)
-
-        # Full 5-minute test grid for this 24h cycle (288 steps x 1,992 GPUs = 573,696 rows)
-        test_bins_5m = np.arange(origin_bin, test_cycle_end, 1, dtype=np.int32)
-        cur_bins = np.repeat(test_bins_5m, engine.num_gpus)
-        all_g = np.tile(np.arange(engine.num_gpus, dtype=np.int32), len(test_bins_5m))
-
-        b1_te = store.extract_b1(cur_bins, all_g, best_l_obs)
-        b2_te = store.extract_b2(cur_bins, all_g)
-
-        p1 = runner.base.adjusted_probability(
-            b1_model.predict_proba(b1_te)[:, 1], true_prior, sample_prior
-        ).reshape(cadence_bins, engine.num_gpus)
-        p2 = runner.base.adjusted_probability(
-            0.5 * b2_lr.predict_proba(b2_te)[:, 1] + 0.5 * b2_gbdt.predict_proba(b2_te)[:, 1],
-            true_prior, sample_prior,
-        ).reshape(cadence_bins, engine.num_gpus)
-
-        # Per-GPU 30-day XID count at origin
-        origin_ns = int(engine.bin_start_ns[origin_bin])
-        cutoff_ns = origin_ns - runner.base.BUFFER_MASK_BINS * runner.base.STEP_NS
-        start_ns = cutoff_ns - 30 * runner.base.DAY_NS
-        xid_counts = np.zeros(engine.num_gpus, dtype=np.float32)
-        for gpu in range(engine.num_gpus):
-            events = history_map.get(gpu)
-            if events is not None and len(events) > 0:
-                right = int(np.searchsorted(events, cutoff_ns, side="left"))
-                left = int(np.searchsorted(events, start_ns, side="left"))
-                xid_counts[gpu] = max(0, right - left)
-
-        s0 = origin_idx * cadence_bins
-        s1 = (origin_idx + 1) * cadence_bins
-        all_p1_5m[s0:s1] = p1
-        all_p2_5m[s0:s1] = p2
-        all_k_5m[s0:s1] = xid_counts[None, :]
-        all_gt_5m[s0:s1] = gt_matrix[test_bins_5m]
-        all_bins_5m[s0:s1] = test_bins_5m
-        all_lobs_5m[s0:s1] = best_l_obs
-
-        if (origin_idx + 1) % 10 == 0 or origin_idx == n_origins - 1:
-            print(f"  [{origin_idx + 1:2d}/{n_origins}] Origins inferred ({(origin_idx + 1) * cadence_bins * engine.num_gpus:,} 5-min rows) in {time.time() - t0_all:.1f}s", flush=True)
+        print(f"[Cached 5-Min Raw Grids] {raw_cache_path}", flush=True)
 
     # Evaluate both 30-minute (stride=6) and 5-minute (stride=1) cadences across Inertia & Pareto configurations
     summary_rows = []
-    out_dir = PROJECT_ROOT / "outputs" / "unified_adst"
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     for cadence_name, step_min, stride in [("30m (Standard)", 30, 6), ("5m (Blox High-Cadence)", 5, 1)]:
         p1_grid = all_p1_5m[::stride]
@@ -461,6 +490,7 @@ def main() -> None:
         k_grid = all_k_5m[::stride]
         gt_grid = all_gt_5m[::stride]
         bins_grid = all_bins_5m[::stride]
+        ltrain_grid = all_ltrain_5m[::stride]
         lobs_grid = all_lobs_5m[::stride]
 
         lam_capped = np.minimum(0.60, 1.0 / (k_grid + 1.0)).astype(np.float32)
@@ -494,9 +524,50 @@ def main() -> None:
                 m_uncap = compute_metrics_and_churn(pf_uncap, gt_grid, step_min)
                 summary_rows.append({"cadence": cadence_name, "model": f"Uncapped Pareto (No Cap + KL γ={gamma}, h={hl}h)", "gamma": gamma, "half_life_h": hl, **m_uncap})
 
-                # Export Top-100 Risk Tape Parquet for Blox Scheduler (5m & 30m)
+                # Export Full 1,992-GPU Scores Parquet (before Top-100 slicing) & Top-100 Risk Tape Parquet
                 T_s, G_s = pf_kl.shape
-                top_order = np.argsort(-pf_kl, axis=1, kind="stable")[:, :100]
+                full_order = np.argsort(-pf_kl, axis=1, kind="stable")
+
+                # 1) Full 1,992-GPU Parquet streamed by origin chunk (memory-efficient)
+                full_path = out_dir / f"integrated_5step_full_scores_{step_min}m.parquet"
+                steps_per_origin = int(24 * 60 // step_min)
+                writer = None
+                gpu_ids_str = engine.gpu_ids.astype(str)
+                for o_idx in range(n_origins):
+                    t0_c = o_idx * steps_per_origin
+                    t1_c = (o_idx + 1) * steps_per_origin
+                    T_c = t1_c - t0_c
+                    ord_c = full_order[t0_c:t1_c]
+                    ranks_c = np.empty_like(ord_c, dtype=np.uint16)
+                    np.put_along_axis(
+                        ranks_c,
+                        ord_c,
+                        np.arange(1, G_s + 1, dtype=np.uint16)[None, :],
+                        axis=1,
+                    )
+                    times_c_ns = np.repeat(engine.bin_start_ns[bins_grid[t0_c:t1_c]], G_s)
+                    chunk_table = pa.Table.from_pydict({
+                        "decision_time": pd.to_datetime(times_c_ns, unit="ns", utc=True),
+                        "gpu_id": np.tile(gpu_ids_str, T_c),
+                        "fused_risk": pf_kl[t0_c:t1_c].ravel(),
+                        "b1_risk": q1[t0_c:t1_c].ravel(),
+                        "b2_risk": p2_grid[t0_c:t1_c].ravel(),
+                        "b1_raw_risk": p1_grid[t0_c:t1_c].ravel(),
+                        "pareto_lambda": lam_capped[t0_c:t1_c].ravel(),
+                        "risk_rank": ranks_c.ravel(),
+                        "L_train_days": np.repeat(ltrain_grid[t0_c:t1_c], G_s),
+                        "L_obs_hours": np.repeat(lobs_grid[t0_c:t1_c], G_s),
+                        "target_24h": gt_grid[t0_c:t1_c].ravel().astype(np.uint8),
+                    })
+                    if writer is None:
+                        writer = pq.ParquetWriter(full_path, chunk_table.schema, compression="zstd")
+                    writer.write_table(chunk_table)
+                if writer is not None:
+                    writer.close()
+                print(f"[Saved Full 1,992-GPU Scores] {full_path} ({T_s * G_s:,} rows, {step_min}-min cadence)", flush=True)
+
+                # 2) Top-100 Risk Tape Parquet for Blox Scheduler (5m & 30m)
+                top_order = full_order[:, :100]
                 step_idx = np.repeat(np.arange(T_s, dtype=np.int32), 100)
                 gpu_idx = top_order.ravel()
                 rank_col = np.tile(np.arange(1, 101, dtype=np.uint16), T_s)
@@ -511,13 +582,13 @@ def main() -> None:
                     "b1_raw_risk": p1_grid[step_idx, gpu_idx],
                     "pareto_lambda": lam_capped[step_idx, gpu_idx],
                     "risk_rank": rank_col,
-                    "L_train_days": np.full(len(step_idx), 21, dtype=np.int64),
+                    "L_train_days": ltrain_grid[step_idx],
                     "L_obs_hours": lobs_grid[step_idx],
                     "target_24h": gt_grid[step_idx, gpu_idx].astype(np.uint8),
                 })
                 tape_path = out_dir / f"integrated_5step_risk_tape_{step_min}m.parquet"
                 tape_df.to_parquet(tape_path, index=False, compression="zstd")
-                print(f"[Saved Risk Tape] {tape_path} ({len(tape_df):,} rows, {step_min}-min cadence)", flush=True)
+                print(f"[Saved Top-100 Risk Tape] {tape_path} ({len(tape_df):,} rows, {step_min}-min cadence)", flush=True)
 
     res_df = pd.DataFrame(summary_rows)
     out_path = out_dir / "integrated_5step_30m_5m_benchmark.csv"
