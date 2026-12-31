@@ -17,6 +17,7 @@
 | [`analyze_cutoff_and_params.py`](analyze_cutoff_and_params.py) | Task 1·2 집계, 3단계 통계 가설검정(Step 1~3), Plot 3종 생성 |
 | [`analyze_branch_divergence.py`](analyze_branch_divergence.py) | Track A `Fusion vs. Branch 1/2` 61일 쌍체 검정, 137,295개 작업 배치 분기 깔때기 및 대표 사례 22건 추출 |
 | [`analyze_algo_compare.py`](analyze_algo_compare.py) | Track B 4×3 비교표 및 시나리오별 61일 쌍체 부트스트랩 검정 |
+| [`generate_paper_figures.py`](generate_paper_figures.py) | IISE 2027 논문(B안) 영문 Figure 6종 생성 및 최종 베이스라인(`FIFO`/`LAS`/`Tiresias-2Q`) 쌍체 검정 |
 | [`build_replay_player.py`](build_replay_player.py) | 1,992-GPU HTML 리플레이 플레이어 생성기 (레거시 `main/all` 용) |
 
 ### 보고서 및 아카이브 산출물 (Git 포함 · parquet 없이 바로 열람 가능)
@@ -28,6 +29,9 @@
   - `study_analysis/` (`CUTOFF_AND_PARAM_STUDY_REPORT.md`, `hypothesis_tests.csv`, `ml_vs_sim_top_pct.csv`, PNG 3종)
   - `branch_analysis/` (`BRANCH_DIVERGENCE_REPORT.md`, `case_study_divergent_hits.csv`, `placement_divergence_funnel.csv`, `paired_branch_tests.csv`)
   - `algo_analysis/` (`ALGO_COMPARE_REPORT.md`, `algo_summary_table.csv`, `algo_paired_tests.csv`)
+- **논문용 영문 Figure 및 베이스라인 검정 (`outputs/paper_figures/`)**:
+  - `fig1_ml_comparison.{png,pdf}`, `fig2_risk_distribution.{png,pdf}`, `fig3_cutoff_elbow.{png,pdf}`, `fig2_3_combined_dist_cutoff.{png,pdf}`, `fig4_algo_comparison.{png,pdf}`, `fig5_baseline_comparison.{png,pdf}` (300 DPI PNG + Vector PDF)
+  - `baseline_paired_tests.json`, `risk_dist_cache.npz`
 
 ---
 
@@ -109,6 +113,16 @@ python simulator/analyze_algo_compare.py
   - `S1 (Top-50%, 1.0x)`: `Greedy=756,000 (3.2ms)` | `SA=704,400` | `Tabu=702,000` | `MILP=803,100 (255ms)`
   - `S2 (Top-50%, 2.5x)`: `OFF=7,722,600` | `Greedy=4,805,700 (5.1ms)` | `SA=5,738,400` | `Tabu=6,105,900` | `MILP=5,899,500 (366ms)`
   - `S3 (Top-100%, 1.0x)`: `Greedy=1,231,200 (2.2ms)` | `SA=1,268,400` | `Tabu=1,220,400` | `MILP=1,735,200 (203ms, Tabu 대비 +514,800, p=0.0186)`
+
+### Step 5. 논문용 영문 Figure 6종 및 최종 베이스라인 비교 생성 (약 1분)
+```powershell
+python simulator/generate_paper_figures.py
+```
+- 산출물: `outputs/paper_figures/` 아래 300 DPI PNG + Vector PDF 6종 및 `baseline_paired_tests.json`
+- 기대 체크포인트 (`Proposed = AC_S1_p50_1x_greedy: 756,000 GPU초` 대비 61일 쌍체 부트스트랩):
+  - `BL_FIFO_OFF`: `3,067,500 GPU초` (`−75.4%`, `p = 1.23e-05`)
+  - `BL_LAS_OFF`: `2,805,000 GPU초` (`−73.0%`, `p = 1.06e-05`)
+  - `AC_S1_1x_OFF` (`Tiresias-2Q`): `2,838,600 GPU초` (`−73.4%`, `p = 1.06e-05`)
 
 ### 참고: 기존 레거시 모드 (2-Stage PM/Drain 비교 및 HTML 플레이어)
 ```powershell
